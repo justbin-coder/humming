@@ -141,12 +141,11 @@ class HummingBackend(ABC):
 
 ---
 
-## 6. 向维护者确认的 3 个问题
+## 6. 向维护者确认的 2 个问题
 
-在提交 Phase 1 Draft PR（原型已完成且 8 项 CPU 单测全绿）前，希望能确认以下 3 点：
+在提交 Phase 1 Draft PR（原型已完成且 8 项 CPU 单测全绿）前，希望能确认以下 2 点：
 
-1. **In-Tree 与 Out-of-Tree 倾向**：是否接受纯 Python 的**主干原生（In-Tree）** `humming/backends/ascend/`（依赖全可选、零 Wheel 膨胀、专属维护者与 950 CI 保障），还是更倾向通过 `entry_points` 将 Ascend 放在**仓外（Out-of-Tree）**？Phase 1 对两种方式均可干净支持。
-2. **`HummingBackend` 与 `LayerConfig`**：这个单一基类契约，以及在 `LayerConfig` 上新增可选、可哈希的 `backend` / `backend_extra` 字段，是否合理？
-3. **`cuda-bindings` 依赖处理**：将 `pyproject.toml` 中的 `cuda-bindings` 改为可选依赖，是合并在 Phase 1 PR 一并处理，还是拆成后续独立 PR 更合适？
+1. **`HummingBackend` 与 `LayerConfig`**：这个单一基类契约，以及在 `LayerConfig` 上新增可选、可哈希的 `backend` / `backend_extra` 字段，是否合理？
+2. **`cuda-bindings` 依赖处理**：将 `pyproject.toml` 中的 `cuda-bindings` 改为可选依赖，是合并在 Phase 1 PR 一并处理，还是拆成后续独立 PR 更合适？
 
 方向对齐后我们即可提交 Phase 1 Draft PR，谢谢！

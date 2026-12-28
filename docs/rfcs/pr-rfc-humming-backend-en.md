@@ -145,8 +145,7 @@ class HummingBackend(ABC):
 
 Before opening the Phase 1 Draft PR (already prototyped and passing all 8 CPU unit tests), we'd appreciate feedback on:
 
-1. **In-tree vs. Out-of-tree**: Would you accept a pure-Python **in-tree** `humming/backends/ascend/` (optional deps, zero wheel bloat, dedicated maintainers & 950 CI), or prefer keeping Ascend **out-of-tree** via `entry_points`? Phase 1 supports both cleanly.
-2. **`HummingBackend` & `LayerConfig`**: Does this minimal single-ABC contract and adding optional hashable `backend` / `backend_extra` fields on `LayerConfig` look reasonable?
-3. **`cuda-bindings` packaging**: Should making `cuda-bindings` optional in `pyproject.toml` go into Phase 1 or a separate follow-up PR?
+1. **`HummingBackend` & `LayerConfig`**: Does this minimal single-ABC contract and adding optional hashable `backend` / `backend_extra` fields on `LayerConfig` look reasonable?
+2. **`cuda-bindings` packaging**: Should making `cuda-bindings` optional in `pyproject.toml` go into Phase 1 or a separate follow-up PR?
 
 Happy to submit the Phase 1 Draft PR once aligned. Thanks!
