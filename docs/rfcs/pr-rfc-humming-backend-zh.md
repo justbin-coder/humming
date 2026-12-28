@@ -94,22 +94,24 @@ class HummingBackend(ABC):
     def get_device_info(self, device: int | torch.device | None = None) -> DeviceInfoProtocol: ...
     @abstractmethod
     def device_context(self, device: int | torch.device | None) -> AbstractContextManager[None]: ...
+    def is_backend_tensor(self, tensor: torch.Tensor) -> bool: ...
+    def check_device(self, layer_config: LayerConfig, device: int | torch.device) -> None: ...
     @abstractmethod
     def is_schema_compatible(
         self,
-        weight_schema: HummingWeightSchema,
         input_schema: HummingInputSchema,
+        weight_schema: HummingWeightSchema,
         *,
         param_dtype: torch.dtype | None = None,
         device: int | torch.device | None = None,
-    ) -> tuple[bool, str]: ...
+    ) -> bool: ...
     @abstractmethod
     def transform_tensors(
         self,
         layer_config: LayerConfig,
         tensors: dict[str, torch.Tensor],
         *,
-        device: int | torch.device | None = None,
+        already_padded: bool = False,
         allow_inplace: bool = False,
     ) -> dict[str, torch.Tensor]: ...
     @abstractmethod
@@ -118,12 +120,18 @@ class HummingBackend(ABC):
         layer_config: LayerConfig,
         *,
         shape_m: int | None = None,
-        gemm_type: GemmType | None = None,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        use_m_major_input_scale: bool = False,
+        gemm_type: str | GemmType | None = "dense",
         device: int | torch.device | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any] | list[dict[str, Any]]: ...
+    ) -> dict[str, Any] | list[Any]: ...
     @abstractmethod
-    def process_input(self, inputs: torch.Tensor, **kwargs: Any) -> Any: ...
+    def process_input(
+        self,
+        inputs: torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]: ...
     @abstractmethod
     def gemm(
         self,
@@ -131,7 +139,7 @@ class HummingBackend(ABC):
         layer_config: str,
         inputs: torch.Tensor,
         weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight_scale: torch.Tensor | None,
         **kwargs: Any,
     ) -> torch.Tensor: ...
     def create_locks(self, device: int | torch.device | None = None) -> torch.Tensor | None:
@@ -150,11 +158,11 @@ class HummingBackend(ABC):
 |---|---|---|
 | 1 | `humming/backends/{base,registry,cuda}.py` *(新增)* | 定义 `DeviceInfoProtocol` 与 `HummingBackend`，实现懒加载后端注册中心（支持主干内置 + 可选 `entry_points`），并将现有 CUDA 逻辑封装为 `CudaBackend`。 |
 | 2 | `humming/device.py` | 在 `DeviceInfo` / `get_device_index` 中将非 CUDA 设备委托给 `get_backend(device)`；保留全部既有 CUDA 属性（`sm_version`、`is_ppu` 等）不变。 |
-| 3 | `humming/schema/base.py`、`humming/schema/humming.py` | 将 `torch.cuda.device(device)` 替换为 `backend.device_context(device)`；将 `is_humming_schema_compatible` 路由至 `backend.is_schema_compatible(...)`。 |
-| 4 | `humming/transform.py`、`humming/config/config.py` | 默认 dtype 选择改用 `info.supports_bfloat16`；`LayerConfig` 允许 `sm_version: int | None = None` 并新增可选 `backend_extra: dict[str, Any] | None = None`；非 CUDA 设备的 `transform_humming_tensors` 分发至 `backend.transform_tensors(...)`。 |
+| 3 | `humming/schema/base.py`、`humming/schema/humming.py` | 将 `torch.cuda.device(device)` 替换为 `backend.device_context(device)`；将 `is_humming_schema_compatible` 路由至 `backend.is_schema_compatible(...)`；在 `convert_symmetric_integer_weight` 中对非 CUDA 张量跳过 CUDA 专属的 `floatNe0m` 重写。 |
+| 4 | `humming/transform.py`、`humming/config/config.py` | 默认 dtype 选择改用 `info.supports_bfloat16`；在 `LayerConfig` 上新增可选、可哈希的 `backend: str \| None = None` 与 `backend_extra: str \| None = None`（初始化时将字典归一化为排序后的 JSON 字符串，保障 `@lru_cache` 与 Dynamo 安全），并在 `sm_version is None` 时保护 CUDA 专属 SM 属性（CUDA C++ 代码生成字节级不变）；非 CUDA 的 `transform_humming_tensors` 分发至 `backend.transform_tensors(...)`。 |
 | 5 | `humming/tune/__init__.py` | 非 CUDA 设备的 `get_heuristics_config(...)` 分发至 `backend.get_heuristics_config(...)`。 |
-| 6 | `humming/ops/{utils,gemm,input,weight}.py`、`humming/layer.py` | 在 `ops/utils.py` 暴露 `get_op_library()` 供后端注册原生 PyTorch `PrivateUse1` 实现；移除 `FakeTensor` 元信息推导中的 `torch.cuda.device`；非 CUDA 的 `humming_gemm` / `process_input` / `layer.py` 经由 `get_backend(...)` 分发。 |
-| 7 | `tests/test_backend_abstraction.py` *(新增)* | 新增纯 PyTorch `MockBackend` 单元测试套件（无需 GPU/NPU，在 CPU/meta 即可全绿），覆盖注册分发、ROCm/CUDA 优先级消歧、端到端前向、`FakeTensor` 与 `torch.compile(fullgraph=True)`。 |
+| 6 | `humming/ops/{utils,gemm,input,weight,bench}.py`、`humming/layer.py` | 在 `ops/utils.py` 暴露 `get_op_library()` 供后端注册原生 PyTorch `PrivateUse1` 实现；将 `humming.kernel.*`、`triton` 与 `cpp_extension` 改为按需懒加载，并在 `not torch.cuda.is_available()` 时跳过 `build_humming_launcher_in_bg()`，确保无 CUDA/triton 环境也可干净 `import humming`；移除非 CUDA `FakeTensor` 元信息推导中的 `torch.cuda.device`；非 CUDA 的 `humming_gemm` / `process_input` / `layer.py` 通过 `@torch.compiler.assume_constant_result` 后端分发。 |
+| 7 | `tests/test_backend_abstraction.py` *(新增)* | 新增纯 PyTorch `MockBackend` 单元测试套件（无需 GPU/NPU/CUDA 头文件，在 CPU 即可全绿），覆盖懒加载 `entry_points` 发现、ROCm/CUDA 优先级与不可用回退、`LayerConfig` 哈希性与 CUDA C++ 代码生成向后兼容、端到端 `HummingLayer` 与 `humming_forward`、`FakeTensor` 及 `torch.compile(fullgraph=True)`（本地已实测 8/8 全部通过）。 |
 
 ### Phase 2 PR — 主干原生 Ascend 950 后端（`humming/backends/ascend/`）
 - 新增纯 Python `humming/backends/ascend/`，首期落地 Ascend 950 Dense GEMM（`MXFP4 × MXFP8`、`MXFP8 × MXFP8`、`W4A8`、`W4A16`、`HiFloat8`），随后扩展至 MoE Grouped/Indexed GEMM，底层基于可选依赖 `ascend-catlass-dsl` 并配套 Ascend 950 CI 测试。
@@ -168,7 +176,7 @@ class HummingBackend(ABC):
 在正式提交 Phase 1 Draft PR 前，非常希望能听取维护者团队对以下 3 点的建议：
 
 1. **In-Tree 与 Out-of-Tree 倾向**：维护者团队是否欢迎一个轻量化、纯 Python 的**主干原生（In-Tree）** `humming/backends/ascend/` 后端（依赖全可选、零 Wheel 膨胀，并由昇腾团队投入专属维护者与 CI 保障），还是更倾向于通过 `entry_points` 走**外部插件（Out-of-Tree）**模式（类似 `vllm-ascend`）？我们的 Phase 1 `HummingBackend` 抽象对两种方式均可无缝支持。
-2. **接口与 `LayerConfig` 扩展方式**：单一基类 `HummingBackend` 契约，以及在 `LayerConfig` 上新增可选、可 JSON 序列化的 `backend_extra: dict[str, Any] | None = None` 字段，是否符合团队对 `humming` 的架构设计预期？
+2. **接口与 `LayerConfig` 扩展方式**：单一基类 `HummingBackend` 契约，以及在 `LayerConfig` 上新增可选、可哈希的 `backend: str | None = None` 与 `backend_extra: str | None = None`（规范化 JSON 字符串，且不改变任何 CUDA C++ 生成代码），是否符合团队对 `humming` 的架构设计预期？
 3. **`cuda-bindings` 依赖处理**：将 `pyproject.toml` 中的 `cuda-bindings` 改为可选依赖，是建议合并在 Phase 1 PR 中一并处理，还是拆成后续独立 PR 更合适？
 
 一旦方向对齐，我们非常乐意立即提交一份干净克制的 Phase 1 Draft PR（附纯 PyTorch Mock Backend 单测套件），并在 Review 过程中紧密配合维护者迭代。再次感谢团队打造了如此优秀的项目！

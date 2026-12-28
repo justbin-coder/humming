@@ -106,15 +106,17 @@ class HummingBackend(ABC):
     def is_backend_tensor(self, tensor: torch.Tensor) -> bool:
         return tensor.device.type == self.device_type
 
+    def check_device(self, layer_config: LayerConfig, device: int | torch.device) -> None: ...
+
     @abstractmethod
     def is_schema_compatible(
         self,
-        weight_schema: HummingWeightSchema,
         input_schema: HummingInputSchema,
+        weight_schema: HummingWeightSchema,
         *,
         param_dtype: torch.dtype | None = None,
         device: int | torch.device | None = None,
-    ) -> tuple[bool, str]: ...
+    ) -> bool: ...
 
     @abstractmethod
     def transform_tensors(
@@ -122,7 +124,7 @@ class HummingBackend(ABC):
         layer_config: LayerConfig,
         tensors: dict[str, torch.Tensor],
         *,
-        device: int | torch.device | None = None,
+        already_padded: bool = False,
         allow_inplace: bool = False,
     ) -> dict[str, torch.Tensor]: ...
 
@@ -132,13 +134,19 @@ class HummingBackend(ABC):
         layer_config: LayerConfig,
         *,
         shape_m: int | None = None,
-        gemm_type: GemmType | None = None,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        use_m_major_input_scale: bool = False,
+        gemm_type: str | GemmType | None = "dense",
         device: int | torch.device | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any] | list[dict[str, Any]]: ...
+    ) -> dict[str, Any] | list[Any]: ...
 
     @abstractmethod
-    def process_input(self, inputs: torch.Tensor, **kwargs: Any) -> Any: ...
+    def process_input(
+        self,
+        inputs: torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]: ...
 
     @abstractmethod
     def gemm(
@@ -147,7 +155,7 @@ class HummingBackend(ABC):
         layer_config: str,
         inputs: torch.Tensor,
         weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight_scale: torch.Tensor | None,
         **kwargs: Any,
     ) -> torch.Tensor: ...
 
@@ -172,8 +180,14 @@ class HummingBackend(ABC):
    - **ROCm / CUDA 消歧**：PyTorch ROCm 的 `device.type` 同样为 `"cuda"`（`torch.version.hip is not None`）。通过 `is_available()` + `priority`（`RocmBackend.priority = 10` > `CudaBackend.priority = 0`），ROCm 后端在 HIP 环境下可干净接管，无需修改核心分发逻辑。
 3. **CUDA 零开销快速路径**：
    - 在 `humming_gemm`、`process_input` 等高频调用入口，当 `inputs.is_cuda` 且当前激活后端是内置 `CudaBackend` 时，**直接走原有编译/发射路径，不经过任何虚函数或字典查表**。
-4. **`LayerConfig` 扩展字段**：
-   - 为避免各硬件往 `LayerConfig` 塞私有字段导致 schema 膨胀，`LayerConfig` 保持 `sm_version: int | None = None`（非 CUDA 可为 `None`），并新增一个可选硬件无关透传字段 `backend_extra: dict[str, Any] | None = None`（兼容 JSON 序列化与 Dynamo 常量折叠）。
+4. **`LayerConfig` 扩展字段与哈希/编译安全性（经实测验证）**：
+   - `LayerConfig` 声明了 `@dataclasses.dataclass(kw_only=True, unsafe_hash=True)` 且作为 `@lru_cache` / `set` 的 Key，因此不能直接存可变 `dict`；
+   - 新增两个可选且可哈希的字段：`backend: str | None = None` 与 `backend_extra: str | None = None`（初始化时若传入 `dict` 自动归一化为 `json.dumps(..., sort_keys=True)`，并提供 `get_backend_extra()` 读取）；
+   - `to_cpp_str()` / `to_macro_cpp_str()` / `to_extern_cpp_str()` 天然跳过 `None`/`str` 字段，CUDA C++ 生成代码字节级 100% 不变；当 `sm_version is None`（非 CUDA 后端）时，所有 CUDA SM 专属属性安全返回 `False` 而不触碰 `current_device`。
+5. **非 CUDA 环境零导入阻塞（经实测验证）**：
+   - `humming/ops/{bench,gemm,input,weight}.py` 将 `triton` 与 `humming.kernel.*`（依赖 `cuda.bindings.driver`）改为函数内按需懒加载；
+   - `humming/ops/utils.py` 懒加载 `torch.utils.cpp_extension`，并在 `not torch.cuda.is_available()` 时跳过 `build_humming_launcher_in_bg()`；
+   - `humming/schema/humming.py` 的 `convert_symmetric_integer_weight()` 在非 CUDA 张量上跳过 CUDA 专属的 `floatNe0m` 重写。
 
 ---
 

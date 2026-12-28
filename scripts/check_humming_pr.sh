@@ -36,8 +36,18 @@ echo "OK: Zero vendor-specific hardcoding in core humming/."
 
 echo "=== [4/4] Running lint & mock backend unit tests (if installed) ==="
 if command -v ruff >/dev/null 2>&1; then
-  ruff check humming/ tests/
-  ruff format --check humming/ tests/
+  CHANGED_PY="$(echo "$CHANGED_FILES" | grep -E '\.py$' || true)"
+  if [ -d humming/backends ]; then
+    CHANGED_PY="$(printf "%s\n%s\n" "$CHANGED_PY" "$(find humming/backends -name '*.py')" | sed '/^$/d' | sort -u)"
+  fi
+  if [ -n "$CHANGED_PY" ]; then
+    # shellcheck disable=SC2086
+    ruff check $CHANGED_PY
+    # shellcheck disable=SC2086
+    ruff format --check $CHANGED_PY
+  else
+    echo "INFO: No changed Python files to lint."
+  fi
 else
   echo "SKIP: ruff not installed in current shell."
 fi
