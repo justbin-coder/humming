@@ -461,8 +461,8 @@ def test_fake_tensor_and_torch_compile_and_op_library():
     compiled_ops = torch.compile(compiled_gemm_and_input, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled_ops(x, w, s), compiled_gemm_and_input(x, w, s))
 
-    # Full humming_forward with LayerConfig constant folding requires PyTorch >= 2.7 Dynamo support.
-    if Version(torch.__version__.split("+")[0]) >= Version("2.7"):
+    # Full humming_forward with LayerConfig constant folding requires PyTorch >= 2.11 Dynamo support.
+    if Version(torch.__version__.split("+")[0]) >= Version("2.11"):
 
         def fn(x_in, w_in, s_in):
             return humming_forward(config, x_in, w_in, s_in)

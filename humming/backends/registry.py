@@ -134,13 +134,20 @@ def reset_backend_registry() -> None:
 
 
 @torch.compiler.assume_constant_result
-def get_backend_by_name(name: str) -> HummingBackend:
-    """Resolve a backend explicitly by its unique name."""
+def _ensure_backend_by_name(name: str) -> str:
+    """Ensure backend `name` is discovered/instantiated and return its primitive key for Dynamo."""
     _ensure_discovered()
     if name not in _registered_backends:
         available = sorted(_registered_backends)
         raise ValueError(f"Unknown humming backend {name!r}; registered backends: {available}")
-    return _get_or_create_instance(name)
+    _get_or_create_instance(name)
+    return name
+
+
+def get_backend_by_name(name: str) -> HummingBackend:
+    """Resolve a backend explicitly by its unique name."""
+    resolved_name = _ensure_backend_by_name(name)
+    return _backend_instances[resolved_name]
 
 
 def get_default_backend() -> HummingBackend:
@@ -165,11 +172,11 @@ def get_default_backend() -> HummingBackend:
 
 
 @torch.compiler.assume_constant_result
-def get_backend_for_device_type(device_type: str) -> HummingBackend:
-    """Resolve and cache the highest-priority backend handling `device_type`."""
+def _resolve_backend_name_for_device_type(device_type: str) -> str:
+    """Resolve and cache the highest-priority backend name for `device_type` (Dynamo-safe primitive)."""
     cached = _device_type_cache.get(device_type)
     if cached is not None:
-        return cached
+        return cached.name
 
     _ensure_discovered()
 
@@ -178,7 +185,7 @@ def get_backend_for_device_type(device_type: str) -> HummingBackend:
         override_backend = get_backend_by_name(env_override.strip())
         if override_backend.device_type == device_type:
             _device_type_cache[device_type] = override_backend
-            return override_backend
+            return override_backend.name
 
     matching = [
         (name, entry)
@@ -201,7 +208,13 @@ def get_backend_for_device_type(device_type: str) -> HummingBackend:
         best_name, _ = max(matching, key=lambda item: (_get_priority(item[1]), item[0] != "cuda"))
         backend = _get_or_create_instance(best_name)
     _device_type_cache[device_type] = backend
-    return backend
+    return backend.name
+
+
+def get_backend_for_device_type(device_type: str) -> HummingBackend:
+    """Resolve and cache the highest-priority backend handling `device_type`."""
+    backend_name = _resolve_backend_name_for_device_type(device_type)
+    return _backend_instances[backend_name]
 
 
 def get_backend(
