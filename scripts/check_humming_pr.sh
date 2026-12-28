@@ -42,10 +42,12 @@ else
   echo "SKIP: ruff not installed in current shell."
 fi
 
-if [ -f tests/test_backend_plugin.py ] && command -v pytest >/dev/null 2>&1; then
+if [ -f tests/test_backend_abstraction.py ] && command -v pytest >/dev/null 2>&1; then
+  pytest -q tests/test_backend_abstraction.py
+elif [ -f tests/test_backend_plugin.py ] && command -v pytest >/dev/null 2>&1; then
   pytest -q tests/test_backend_plugin.py
 else
-  echo "INFO: tests/test_backend_plugin.py not yet created or pytest unavailable."
+  echo "INFO: tests/test_backend_abstraction.py not yet created or pytest unavailable."
 fi
 
 echo "=== ALL PR GUARD CHECKS PASSED ==="

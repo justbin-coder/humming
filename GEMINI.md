@@ -13,7 +13,7 @@
 ## 1. 项目背景与核心业务需求
 
 ### 1.1 业务定位
-- **目标**：面向**华为昇腾 Ascend 950** 硬件，构建对标业界标杆量化推理算子库 **`vllm-project/humming`** 的昇腾原生轻量化 JIT 量化 GEMM 生态后端（`humming-npu`），一次适配同时服务 **`vLLM-Ascend`** 与 **`SGLang-NPU`**，避免框架侧重复造量化算子轮子。
+- **目标**：面向**华为昇腾 Ascend 950** 硬件，在业界标杆量化推理算子库 **`vllm-project/humming`** 中构建昇腾原生轻量化 JIT 量化 GEMM 生态后端（**第一优先主干原生 In-Tree `humming/backends/ascend/`**；若上游拒绝 In-Tree，则回退至 Out-of-Tree 插件 `humming-npu`），一次适配同时服务 **`vLLM-Ascend`** 与 **`SGLang`**，避免框架侧重复造量化算子轮子。
 - **核心差异化价值（绝不偏离）**：
   - 不是做一个把 API 简单转发给 CANN `aclnn` 的“薄路由壳”（否则无法解决长尾量化组合爆炸，框架也没有接入动力）；
   - 而是守住 Humming 的核心基因：**轻量化 + 多量化组合覆盖 + 按需 JIT 编译 + 磁盘缓存**，支持 Dense GEMM 与 MoE GEMM（Indexed / Grouped）。
@@ -29,18 +29,22 @@
 
 ## 2. 确定后的双层技术架构
 
-### 2.1 上层：`vllm-project/humming` 插件化硬件后端抽象（向上游提交 RFC & PR）
+### 2.1 上层：`vllm-project/humming` 多后端抽象与三阶上游演进策略（向上游提交 RFC & PR）
+- **三阶演进策略（先争最优、保留退路）**：
+  1. **Priority 1（首选 · 主干原生 In-Tree）**：先合入 **Phase 1 PR**（`humming/backends/{base,registry,cuda}.py` 轻量化多后端抽象），再合入 **Phase 2 PR**（主干原生纯 Python `humming/backends/ascend/` + 可选依赖 `pip install "humming-kernels[ascend]"` + 昇腾 950 CI 承诺），类似 `SGLang` 主干原生模式，避免生态割裂与长期跟上游同步成本；
+  2. **Priority 2（回退 · Out-of-Tree 插件）**：若社区明确偏好类似 `vllm-ascend` 的仓外模式，则利用 Phase 1 已预留的 `importlib.metadata.entry_points(group="humming.backends")` 钩子，将昇腾实现放在独立包 `humming-npu` 发布（注意：此形态仍需上游先合入 Phase 1 抽象层 PR）；
+  3. **Priority 3（兜底 · 独立包 / Fork）**：仅当社区彻底拒绝多后端抽象 PR 时，才完全脱离上游独立维护（零社区依赖，但需长期跟上游同步）。
 - **参考范本**：
-  1. **`vLLM` Platform Plugin**（`importlib.metadata.entry_points(group="humming.backends")`）：核心仓零非 CUDA 代码、零非 CUDA 依赖，外部硬件独立发包；
+  1. **`SGLang` 主干原生 + `vLLM` Platform Plugin 双兼容**：`humming/backends/registry.py` 同时支持主干内置后端与可选 `entry_points(group="humming.backends")`；
   2. **`Triton` Backend / Driver 职责分离**：上层仅抽象硬件无关的量化语义与调用契约，底层微架构细节（CUDA TMA/WGMMA/SM vs 昇腾 Cube/Vector/UB）各归各家；
   3. **`PyTorch torch.library` 原生设备分发**：复用 `humming/ops/utils.py` 现有 `Library("humming", "FRAGMENT")` 机制，支持 `PrivateUse1` 分发键与 `FakeTensor` / `torch.compile(fullgraph=True)`。
 - **上游 PR 铁律（4 条红线，改动前必须逐条自检）**：
   1. **CUDA 热路径零开销、零行为变更**：不修改 `humming/include/**/*.cuh`、`humming/csrc/**` 与任何 CUDA 性能代码；
-  2. **核心包零非 CUDA 依赖**：不引入 `torch_npu` / CANN 依赖，保持 `humming-kernels` ~500KB 轻量化；
+  2. **默认核心包零非 CUDA 强依赖、零 Wheel 膨胀**：NPU 运行时依赖严格作为可选 extra（`[ascend]`），纯 Python CATLASS DSL 模块不引入任何 C++ 编译或二进制产物，保持 `humming-kernels` ~500KB 轻量化；
   3. **保住 `torch.compile(fullgraph=True)` 与 `FakeTensor`**：所有跨后端算子与配置解析必须对 Dynamo 透明；
   4. **保持上游 `vLLM` Public Contract 100% 兼容**：覆盖 `vllm/utils/humming.py` 暴露的全部 6 类符号（`dtypes`、`schema.*`、`LayerConfig`、`prepare_and_transform_humming_tensors`、`get_heuristics_config`、`humming_forward`/`process_input`）。
 
-### 2.2 下层：独立插件仓 `humming-npu`（面向 Ascend 950）
+### 2.2 下层：Ascend 950 后端实现（In-Tree `humming/backends/ascend/` / 回退仓 `humming-npu/`）
 - **核心算子底座**：主力采用 **`cann/catlass` v2.1–v2.3 Python DSL（`ascend-catlass-dsl` / `tla_dsl`）**（基于 AscendNPU-IR + TLA MLIR，官方实测相比 C++ 模板编译提速 80%+，原生支持 950 的 MXFP4/MXFP8/HiFloat8/L0C inline quant/SIMT/`tla.from_dlpack`）。
 - **MoE Grouped GEMM 演进策略**：
   - 优先基于 CATLASS Python DSL 编写外层 Grouped/Indexed Tile Scheduler（底层矩阵乘原语已齐备）；
@@ -68,7 +72,7 @@
 ├── scripts/
 │   └── check_humming_pr.sh                        # 上游 PR 零污染守门脚本（禁改 CUDA 内核 + lint + 单测）
 ├── humming/                                       # 上游 vllm-project/humming 克隆仓（PR 开发分支：feat/pluggable-backend）
-├── humming-npu/                                   # 昇腾 950 独立插件仓（通过 entry_points 注册到 humming）
+├── humming-npu/                                   # 昇腾 950 后端原型 & Out-of-Tree 回退包（In-Tree 合入后模块可直接迁入 humming/backends/ascend/）
 │   ├── pyproject.toml                             # 声明 [project.entry-points."humming.backends"]
 │   └── humming_npu/
 │       ├── backend.py                             # NpuHummingBackend 实现
@@ -96,10 +100,10 @@
 
 1. **`humming/` 仓严格遵循上游代码规范**：
    - 开发前先阅读 `humming/AGENTS.md`（代码风格、ruff 110 行宽、`ruff check` / `ruff format`、清晰变量命名）；
-   - 所有上游解耦改动**必须新建独立分支**（如 `feat/backend-abstraction`），保持 `main` 与 `origin/main` 干净同步；
-   - 任何 PR 必须附带 **纯 PyTorch Mock Backend 插件单测**（不依赖 NPU/GPU 也能在 CI 跑绿），验证 `entry_points` 发现、`FakeTensor`、`torch.compile(fullgraph=True)` 与 CUDA 路径零回归。
-2. **`humming-npu/` 保持与上游核心仓解耦**：
-   - 不在 `humming/` 中写任何 Ascend 专属逻辑；
-   - 所有 950 特化逻辑（如 `FRACTAL_NZ` 重排、CATLASS DSL 调用、950 Heuristics）一律收敛在 `humming-npu/`。
+   - 所有上游解耦改动**必须新建独立分支**（Phase 1 抽象层 PR 使用 `feat/pluggable-backend`，Phase 2 主干昇腾 PR 单独拉分支），保持 `main` 与 `upstream/main` 干净同步；
+   - 任何 Phase 1 抽象层 PR 必须附带 **纯 PyTorch Mock Backend 单测**（`tests/test_backend_abstraction.py`，不依赖 NPU/GPU 也能在 CI 跑绿），验证注册分发、`entry_points`、`FakeTensor`、`torch.compile(fullgraph=True)` 与 CUDA 路径零回归。
+2. **Phase 1 与 Phase 2 严格边界隔离**：
+   - **Phase 1 抽象层 PR（`feat/pluggable-backend`）** 严禁夹带任何 Ascend 专属代码，保持纯硬件无关抽象；
+   - **Phase 2 昇腾后端（In-Tree `humming/backends/ascend/` 或回退 `humming-npu/`）** 将所有 950 特化逻辑（如 `FRACTAL_NZ` 重排、CATLASS DSL 调用、950 Heuristics）完整收敛在独立 `ascend/` 子模块内，不污染核心公共层。
 3. **文档先行原则**：
    - 修改 `HummingBackend` 抽象契约时，同步更新 `docs/specs/02-humming-backend-abstraction-spec.md` 与 `docs/rfcs/pr-rfc-humming-backend-en.md`。
