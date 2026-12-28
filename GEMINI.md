@@ -2,12 +2,6 @@
 
 > 本文件为 `/Users/justbin/project/CANN/third-ops-ada` 项目的核心上下文与开发规范。后续在此目录下开展的所有设计、编码、测试与上游 PR 沟通均以本文件为准。
 
-
-> **⚠️ 分支隔离铁律（团队协作必读）**：
-> - `main`：与上游 `vllm-project/humming:main` 保持 100% 同步，禁止直接修改。
-> - `dev/ascend-workspace`（**当前分支**）：团队共享的 Agent 开发环境（含 `GEMINI.md`、`.agents/skills/`、`docs/`、`scripts/`），**严禁合入上游 PR 分支**！
-> - `feat/pluggable-backend`：纯上游 PR 开发分支（必须直接从 `upstream/main` 切出），**只包含纯 Python 解耦代码与 Mock 单测**，绝不携带任何昇腾 Skill 或中文文档。
-
 ---
 
 ## 1. 项目背景与核心业务需求
@@ -60,7 +54,14 @@
 /Users/justbin/project/CANN/third-ops-ada/
 ├── GEMINI.md                                      # 本文件：项目总上下文与约束规范
 ├── README.md                                      # 项目总览与快速入口
-├── .agents/skills/                                # 项目级精选昇腾/CANNBot Skills（8 个，按需加载）
+├── .agents/skills/                                # 项目级精选昇腾/CANNBot Skills（15 个，按需加载）
+│   ├── catlass-python-workflow/                   # 【官方】CATLASS Python TLA 算子开发总控工作流
+│   ├── catlass-python-design/                     # 【官方】CATLASS Python 算子设计规范
+│   ├── catlass-python-develop/                    # 【官方】CATLASS Python 流水线骨架（gemm_pipelined）与开发门禁
+│   ├── catlass-python-optimize/                   # 【官方】CATLASS Python Profiler 驱动迭代调优与账本
+│   ├── catlass-python-bench/                      # 【官方】CATLASS Python 配对 Benchmark 与口径规范
+│   ├── catlass-python-code-review/                # 【官方】CATLASS Python 39 项交付代码质量审查
+│   ├── catlass-python-knowledge/                  # 【官方】OKF 知识库检索入口（配套 .cannbot/cannbot-knowledge）
 │   ├── torch-custom-ops-guide/                    # torch.library / PrivateUse1 / FakeTensor 入图
 │   ├── torch-npugraph-ex-compile-error-diagnosis/ # torch.compile / 图模式报错定位
 │   ├── npu-arch/                                  # Ascend 950 NpuArch / SocVersion / 硬件参数
@@ -69,6 +70,7 @@
 │   ├── npu-op-benchmark/                          # NPU 算子 Benchmark
 │   ├── vllm-ascend/                               # vLLM-Ascend 集成开发指南
 │   └── catlass-operator-design/                   # CATLASS 模板/Epilogue 设计参考
+├── .cannbot/cannbot-knowledge/                    # 官方 cannbot-knowledge（knowledge/ops/catlass-dsl/，含 scale_cache/SWAT/gemm_optimization_ladder）
 ├── scripts/
 │   └── check_humming_pr.sh                        # 上游 PR 零污染守门脚本（禁改 CUDA 内核 + lint + 单测）
 ├── humming/                                       # 上游 vllm-project/humming 克隆仓（PR 开发分支：feat/pluggable-backend）
@@ -91,7 +93,10 @@
     │   ├── pr-rfc-humming-backend-en.md           # 【可直接提交 GitHub】英文 RFC / PR 沟通稿
     │   └── pr-rfc-humming-backend-zh.md           # 中文评审与对齐稿
     └── research/
-        └── reference-benchmarks.md                # 业界范本参考（vLLM / Triton / PyTorch / DeepJIT / CATLASS）
+        ├── reference-benchmarks.md                # 业界范本参考（vLLM / Triton / PyTorch / DeepJIT / CATLASS）
+        ├── stage1-179-950-audit.md                # Stage 1：179 实机环境、CATLASS 2.3.0 并发审计与 CANN AOT 基线
+        ├── stage2-3-jit-vs-aot-950-report.md      # Stage 2/3：W4A8 MXFP CATLASS TLA 优化账本与 JIT vs AOT 实测报告
+        └── jit_vs_aot_950.json                    # 27 个 Shape 的原始 JIT vs AOT 基准数据（Eager + NPUGraph + Profiler）
 ```
 
 ---

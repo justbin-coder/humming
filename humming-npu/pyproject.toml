@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "humming-npu"
+version = "0.1.0"
+description = "Huawei Ascend 950 backend plugin for vllm-project/humming (CATLASS Python TLA DSL)"
+requires-python = ">=3.10"
+dependencies = [
+    "filelock",
+]
+
+[project.entry-points."humming.backends"]
+ascend = "humming_npu.backend:NpuHummingBackend"
+
+[tool.setuptools.packages.find]
+include = ["humming_npu*"]
