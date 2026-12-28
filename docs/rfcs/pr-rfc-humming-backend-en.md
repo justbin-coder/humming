@@ -1,90 +1,65 @@
-# [RFC] Multi-Accelerator Backend Abstraction & In-Tree Ascend NPU Support
+# [RFC] Multi-Accelerator Backend Abstraction & Lightweight In-Tree Backend Support
 
-## 1. Background & Appreciation
+## 1. Summary
 
-First, huge thanks to the Ant Group and vLLM teams for building and open-sourcing **`humming`**! Its design hits a rare sweet spot in quantized inference: an ultra-lightweight (~500 KB) JIT-compiled wheel, a clean and expressive sub-8-bit `dtypes` system, 10+ unified checkpoint schemas (`humming.schema.*`), standout Dense & MoE performance across NVIDIA architectures, and seamless integration into `vLLM` via `vllm/utils/humming.py`.
+First, thanks to the Ant Group and vLLM teams for building **`humming`**—its ~500 KB JIT wheel, sub-8-bit `dtypes`, unified `humming.schema.*` layer, and clean `vLLM` integration make it a great foundation for quantized inference.
 
-We are working on the **Huawei Ascend NPU** ecosystem—specifically targeting **Ascend 950** (with native low-bit MXFP4 / MXFP8 / HiFloat8 hardware support) for **`vLLM-Ascend`** and **`SGLang`**. Rather than fragmenting the ecosystem with a separate fork, **we would love to contribute a clean, zero-overhead multi-backend abstraction to `vllm-project/humming` and bring first-class, in-tree Ascend 950 support** (powered by Ascend's pure-Python `cann/catlass` DSL), while keeping the architecture equally friendly for **AMD ROCm**, **Intel XPU**, and future accelerators.
-
----
-
-## 2. Motivation & Current Coupling Points
-
-Because `humming` was built CUDA-first (and CUDA-compatible accelerators like PPU can naturally share the SM80 path via `is_ppu` / `ppu_sm80.py`), a small set of top-level Python entry points currently assume CUDA directly:
-
-1. **Device discovery (`humming/device.py`)**: Rejects any `torch.device` where `device.type != "cuda"` and exposes SM-only fields (`sm_version`, `sm_major`).
-2. **Schema context & compatibility (`humming/schema/base.py`, `humming/schema/humming.py`)**: `convert_humming()` unconditionally enters `with torch.cuda.device(device):`, and `is_humming_schema_compatible()` checks NVIDIA SM capability tables directly.
-3. **Weight transform & heuristics (`humming/transform.py`, `humming/tune/__init__.py`)**: `prepare_layer_config()`, `transform_humming_tensors()`, and `get_heuristics_config()` assume `sm_version` and CUDA/PPU MMA layouts.
-4. **Op registration & tracing (`humming/ops/utils.py`, `humming/ops/gemm.py`, `humming/layer.py`)**: `register_op()` registers only `dispatch_key="CUDA"`, `_prepare_kernels_op()` calls `with torch.cuda.device(device):` even on `FakeTensor`, and `layer.py` checks `param.is_cuda`.
-
-Decoupling these entry points behind a thin Python `HummingBackend` interface allows downstream frameworks (`vLLM` / `SGLang`) to reuse Humming's entire `dtypes`, `schema.*`, and `forward` contract across heterogeneous hardware with zero framework-side branching.
+Today, a small number of top-level Python entry points assume CUDA directly. This RFC proposes:
+1. **Phase 1**: A thin, zero-overhead Python `HummingBackend` abstraction decoupling those entry points (usable by **ROCm**, **Ascend**, **XPU**, and future accelerators, while leaving all CUDA kernels untouched).
+2. **Phase 2**: Adding a lightweight, pure-Python **in-tree** `humming/backends/ascend/` backend targeting **Ascend 950** (optional extra `pip install "humming-kernels[ascend]"`, zero wheel bloat, backed by dedicated maintainers and CI)—or keeping it out-of-tree via `entry_points` if maintainers prefer.
 
 ---
 
-## 3. Why In-Tree Ascend 950 Support Stays Ultra-Lightweight
+## 2. Current Coupling Points
 
-We are acutely mindful of keeping `humming` fast, clean, and lightweight for CUDA users. Our proposed **in-tree** Ascend 950 backend (`humming/backends/ascend/`) is specifically designed to impose **zero bloat and zero burden** on the existing codebase:
+Only a few top-level Python paths currently hardcode CUDA assumptions:
 
-1. **Zero changes to CUDA kernels & C++/CUDA runtime**: `humming/include/**`, `humming/csrc/**`, `humming/jit/**`, `humming/kernel/**`, and `humming/tune/sm*.py` remain **100% untouched**.
-2. **Zero overhead on CUDA hot paths**: When `inputs.is_cuda` and `CudaBackend` is active, execution follows the exact existing path with zero added overhead and 100% pass rate on all CUDA tests and benchmarks.
-3. **Pure-Python backend, no wheel bloat & optional dependencies only**: Because our Ascend 950 kernels are authored via Ascend's open-source **`cann/catlass` Python DSL (`ascend-catlass-dsl`)**, the in-tree `humming/backends/ascend/` directory consists purely of lightweight Python modules (a few dozen KB—zero C++ compilation or binary artifacts added to the default wheel), with NPU runtime packages declared strictly as an optional extra (`pip install "humming-kernels[ascend]"`).
-4. **Dedicated maintenance & CI commitment**: Following the `SGLang` Ascend integration model, our team will dedicate active maintainers and work with the community to provide **Ascend 950 CI verification**, ensuring non-CUDA changes never slow down or break CUDA development.
-5. **Full `torch.compile(fullgraph=True)` & `FakeTensor` compatibility**: Preserve Dynamo constant-folding in `forward.py` and keep `FakeTensor` meta inference hardware-agnostic.
-
-### Non-Goals
-- **No low-level micro-architecture abstraction**: We explicitly do **not** attempt to unify CUDA-specific primitives (`TMA`, `WGMMA`/`UMMA`, `ldmatrix`, shared memory swizzling, `cubin` patching, or NVRTC/NVCC compilation) across accelerators. Each backend under `humming/backends/<target>/` fully owns its native kernel templates, JIT compilation/caching, and tuning heuristics.
+- **Device & Schema**: `humming/device.py` rejects `device.type != "cuda"`; `schema/base.py` calls `torch.cuda.device(device)`; `schema/humming.py` checks NVIDIA SM tables and calls CUDA-only `ops.convert_weight`.
+- **Config, Transform & Tuning**: `LayerConfig` assumes an integer `sm_version` and `current_device.is_ppu`; `transform.py` and `tune/__init__.py` dispatch directly to CUDA/PPU layouts and heuristics.
+- **Ops & Import Path**: `ops/gemm.py`, `ops/input.py`, `ops/utils.py`, and `layer.py` assume CUDA tensors / `dispatch_key="CUDA"`, and `ops/{bench,gemm,input,weight}.py` eagerly import `triton` and `humming.kernel.*` (`cuda-bindings`) on `import humming`.
 
 ---
 
-## 4. Proposed Architecture (In-Tree First, Plugin-Compatible)
+## 3. Design Principles & Non-Goals
 
-### 4.1 High-Level Layering
+- **Zero CUDA impact**: `humming/include/**`, `humming/csrc/**`, `humming/jit/**`, `humming/kernel/**`, and `humming/tune/sm*.py` remain **100% untouched**. CUDA hot paths keep a single constant-folded fast-path check with zero added overhead and identical C++ codegen.
+- **Zero default wheel bloat**: Core `humming-kernels` keeps zero required non-CUDA dependencies. Because the proposed Ascend 950 backend is authored in pure Python via `ascend-catlass-dsl`, `humming/backends/ascend/` adds only lightweight Python files (no C++/binaries), with runtime deps strictly under optional extra `[ascend]`.
+- **Full `torch.compile(fullgraph=True)` & `FakeTensor` compatibility**: Backend resolution uses `@torch.compiler.assume_constant_result`; `LayerConfig` stays hashable and Dynamo-friendly.
+- **Non-Goal**: No low-level micro-architecture unification (`TMA`, `WGMMA`/`UMMA`, `cubin` patching, or NVRTC/NVCC). Each backend owns its native kernel templates, JIT cache, and tuning heuristics.
+
+---
+
+## 4. Proposed Design
+
+### 4.1 Layering
 
 ```text
-                vLLM / SGLang (unchanged public API via humming.*)
-                                       │
-┌──────────────────────────────────────▼──────────────────────────────────────┐
-│  humming Core (Hardware-Agnostic Layer)                                     │
-│  • humming.dtypes & humming.schema.* (shared types & 10+ checkpoint schemas)│
-│  • LayerConfig (quant semantics shared; optional backend_extra dict)        │
-│  • humming.backends.registry (in-tree backends + optional entry_points)     │
-│  • Public facades: device / schema / transform / tune / forward / ops       │
-└───────────────────┬─────────────────────────────────────┬───────────────────┘
-                    │ device.type == "cuda"               │ device.type == "npu"
-                    ▼                                     ▼
-┌────────────────────────────────────┐ ┌──────────────────────────────────────┐
-│ humming/backends/cuda/             │ │ humming/backends/ascend/ (In-Tree)   │
-│ • Existing DeviceInfo (SM query)   │ │ • Ascend 950 DeviceInfo (SoC/arch)   │
-│ • Existing NVRTC/NVCC JIT & cubin  │ │ • 950 quant capability matrix        │
-│ • Existing sm75–sm121 / ppu_sm80   │ │   (MXFP4/MXFP8/HiFloat8/W4A8/W4A16)  │
-│ • Existing .cuh kernels (untouched)│ │ • Pure-Python CATLASS DSL JIT + cache│
-└────────────────────────────────────┘ └──────────────────────────────────────┘
+          vLLM / SGLang (unchanged humming.* public API)
+                                │
+┌───────────────────────────────▼───────────────────────────────┐
+│  humming Core (hardware-agnostic)                             │
+│  • dtypes, schema.*, LayerConfig (+ optional backend fields)  │
+│  • humming.backends.registry (in-tree + optional entry_points)│
+└──────────────────┬───────────────────────────┬────────────────┘
+                   │ cuda                      │ npu / rocm / xpu
+                   ▼                           ▼
+┌────────────────────────────────┐ ┌────────────────────────────┐
+│ humming/backends/cuda.py       │ │ humming/backends/<target>/ │
+│ • Wraps existing CUDA path     │ │   (or entry_points plugin) │
+│ • Existing .cuh / JIT untouched│ │ • Native device / schema   │
+└────────────────────────────────┘ │ • Native transform / JIT   │
+                                   └────────────────────────────┘
 ```
 
-*(Note: Adding a lightweight `entry_points(group="humming.backends")` fallback in `registry.py` takes ~15 lines of code, so external out-of-tree plugins are also naturally supported if preferred for any accelerator.)*
+### 4.2 Minimal Contract (`humming/backends/base.py`)
 
-### 4.2 Minimal `HummingBackend` Contract (`humming/backends/base.py`)
-
-We keep the abstraction deliberately thin—one `DeviceInfoProtocol` and one `HummingBackend` ABC matching the exact `vLLM` public surface (`vllm/utils/humming.py`):
+One `DeviceInfoProtocol` (`index`, `device_type`, `name`, `arch_id`, `supports_bfloat16`) and one `HummingBackend` ABC aligned with `vllm/utils/humming.py`:
 
 ```python
-class DeviceInfoProtocol(Protocol):
-    @property
-    def index(self) -> int: ...
-    @property
-    def device_type(self) -> str: ...   # e.g. "cuda", "npu", "xpu"
-    @property
-    def name(self) -> str: ...
-    @property
-    def arch_id(self) -> str: ...       # e.g. "sm90", "gfx942", "ascend950"
-    @property
-    def supports_bfloat16(self) -> bool: ...
-
-
 class HummingBackend(ABC):
     name: str          # e.g. "cuda", "ascend", "rocm"
-    device_type: str   # matches torch.device.type ("cuda", "npu", ...)
-    priority: int = 0  # resolves shared device_type (e.g. ROCm HIP vs NVIDIA CUDA)
+    device_type: str   # torch.device.type ("cuda", "npu", ...)
+    priority: int = 0  # disambiguates shared device_type (e.g. ROCm HIP vs CUDA)
 
     @classmethod
     def is_available(cls) -> bool: ...
@@ -128,9 +103,7 @@ class HummingBackend(ABC):
     ) -> dict[str, Any] | list[Any]: ...
     @abstractmethod
     def process_input(
-        self,
-        inputs: torch.Tensor,
-        **kwargs: Any,
+        self, inputs: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]: ...
     @abstractmethod
     def gemm(
@@ -148,35 +121,32 @@ class HummingBackend(ABC):
 
 ---
 
-## 5. Phased PR Plan & Minimal Touchpoint Map
+## 5. Phased PR Plan (Phase 1 Prototype Verified)
 
-To keep every PR small, clean, and easy to review, we propose landing this in two clean phases:
+### Phase 1 PR — Backend Abstraction Only (7 Localized Touchpoints)
 
-### Phase 1 PR — Hardware Backend Abstraction Only (7 Localized Python Touchpoints)
-
-| # | File(s) | Minimal Change |
+| # | Files | Minimal Change |
 |---|---|---|
-| 1 | `humming/backends/{base,registry,cuda}.py` *(new)* | Define `DeviceInfoProtocol` & `HummingBackend`, lazy backend registry (in-tree + optional `entry_points`), and wrap existing CUDA behavior in `CudaBackend`. |
-| 2 | `humming/device.py` | Delegate non-CUDA devices in `DeviceInfo` / `get_device_index` to `get_backend(device)`; keep all CUDA properties (`sm_version`, `is_ppu`, etc.) unchanged. |
-| 3 | `humming/schema/base.py`, `humming/schema/humming.py` | Replace `torch.cuda.device(device)` with `backend.device_context(device)`; route `is_humming_schema_compatible` through `backend.is_schema_compatible(...)`; skip CUDA-only `floatNe0m` rewrite in `convert_symmetric_integer_weight` for non-CUDA tensors. |
-| 4 | `humming/transform.py`, `humming/config/config.py` | Use `info.supports_bfloat16` for default dtype selection; add optional hashable `backend: str \| None = None` and `backend_extra: str \| None = None` (normalizing dict inputs to sorted JSON for `@lru_cache` / Dynamo safety) on `LayerConfig`, guard CUDA-only SM properties when `sm_version is None` (zero C++ codegen change); dispatch non-CUDA `transform_humming_tensors` to `backend.transform_tensors(...)`. |
+| 1 | `humming/backends/{base,registry,cuda}.py` *(new)* | `DeviceInfoProtocol`, `HummingBackend`, lazy registry (in-tree + optional `entry_points("humming.backends")`), and built-in `CudaBackend`. |
+| 2 | `humming/device.py` | Delegate non-CUDA devices to `get_backend(device)`; add `device_type`, `arch_id`, `supports_bfloat16` to `DeviceInfo`. |
+| 3 | `humming/schema/{base,humming}.py` | Use `backend.device_context(device)`; route `is_humming_schema_compatible`; skip CUDA-only `floatNe0m` rewrite on non-CUDA weights. |
+| 4 | `humming/config/config.py`, `humming/transform.py` | Add optional hashable `backend: str \| None` and `backend_extra: str \| None` (sorted JSON) on `LayerConfig`; guard SM properties when `sm_version is None` (byte-identical CUDA C++ codegen); dispatch non-CUDA `transform_humming_tensors`. |
 | 5 | `humming/tune/__init__.py` | Dispatch non-CUDA `get_heuristics_config(...)` to `backend.get_heuristics_config(...)`. |
-| 6 | `humming/ops/{utils,gemm,input,weight,bench}.py`, `humming/layer.py` | Expose `get_op_library()` in `ops/utils.py` for native PyTorch `PrivateUse1` registration; lazily import `humming.kernel.*`, `triton`, and `cpp_extension` and guard `build_humming_launcher_in_bg()` when `not torch.cuda.is_available()` so `import humming` works cleanly without CUDA/triton; remove `torch.cuda.device` from non-CUDA `FakeTensor` meta inference; route non-CUDA `humming_gemm` / `process_input` / `layer.py` calls via `@torch.compiler.assume_constant_result` backend dispatch. |
-| 7 | `tests/test_backend_abstraction.py` *(new)* | Add a pure-PyTorch `MockBackend` unit test suite (runs on CPU without GPU/NPU/CUDA headers) covering lazy `entry_points` discovery, ROCm/CUDA priority & unavailability fallback, `LayerConfig` hashability & CUDA C++ codegen backward compatibility, end-to-end `HummingLayer` & `humming_forward`, `FakeTensor`, and `torch.compile(fullgraph=True)` (8/8 tests verified passing locally). |
+| 6 | `humming/ops/{utils,gemm,input,weight,bench}.py`, `humming/layer.py` | Expose `get_op_library()` for `PrivateUse1`; lazily import `triton`, `cpp_extension`, and `humming.kernel.*`; guard `build_humming_launcher_in_bg()` when CUDA is unavailable; route non-CUDA `humming_gemm` / `process_input` / `HummingLayer`. |
+| 7 | `tests/test_backend_abstraction.py` *(new)* | Pure-PyTorch CPU `MockBackend` test suite (8 tests, no GPU/NPU/CUDA headers required): lazy `entry_points`, ROCm/CUDA priority fallback, `LayerConfig` hashability & CUDA C++ codegen parity, `HummingLayer` + `humming_forward`, `FakeTensor`, and `torch.compile(fullgraph=True)`. |
 
-### Phase 2 PR — In-Tree Ascend 950 Backend (`humming/backends/ascend/`)
-- Add pure-Python `humming/backends/ascend/` covering Ascend 950 Dense GEMM (`MXFP4 × MXFP8`, `MXFP8 × MXFP8`, `W4A8`, `W4A16`, `HiFloat8`) first, followed by MoE Grouped/Indexed GEMM, backed by optional `ascend-catlass-dsl` and Ascend 950 CI tests.
-
-*(Optional packaging follow-up)*: Make `cuda-bindings` in `pyproject.toml` conditional/optional so non-CUDA environments (e.g., Ascend NPU / ARM64) can install `humming-kernels` cleanly without pulling NVIDIA-specific wheels.
+### Phase 2 PR — Ascend 950 Backend (`humming/backends/ascend/`)
+- Pure-Python Ascend 950 backend (Dense GEMM first: `MXFP4×MXFP8`, `MXFP8×MXFP8`, `W4A8`, `W4A16`, `HiFloat8`; then MoE) with optional `[ascend]` dependency and dedicated CI coverage.
+- *(Optional follow-up)*: Make `cuda-bindings` conditional/optional in `pyproject.toml` for non-CUDA installs.
 
 ---
 
-## 6. Open Questions for Maintainers
+## 6. Questions for Maintainers
 
-We would greatly appreciate your feedback on three quick points before opening the Phase 1 Draft PR:
+Before opening the Phase 1 Draft PR (already prototyped and passing all 8 CPU unit tests), we'd love quick feedback on:
 
-1. **In-tree vs. Out-of-tree preference**: Would maintainers welcome a lightweight, pure-Python **in-tree** `humming/backends/ascend/` backend (with optional extra deps, zero wheel bloat, and Ascend-dedicated maintainers/CI), or does the project prefer keeping non-CUDA backends **out-of-tree** via `entry_points` (similar to `vllm-ascend`)? Our Phase 1 `HummingBackend` abstraction supports both cleanly.
-2. **Interface & `LayerConfig` extensibility**: Does the minimal 1-base-class `HummingBackend` contract and adding optional hashable `backend: str | None = None` and `backend_extra: str | None = None` (canonical JSON string) fields on `LayerConfig` (preserving identical CUDA C++ codegen) align with your design goals?
-3. **`cuda-bindings` packaging**: Should making `cuda-bindings` optional in `pyproject.toml` be included in Phase 1 or handled in a separate follow-up PR?
+1. **In-tree vs. Out-of-tree**: Would you welcome a pure-Python **in-tree** `humming/backends/ascend/` (optional deps, zero wheel bloat, dedicated maintainers & CI), or prefer keeping non-CUDA backends **out-of-tree** via `entry_points`? Phase 1 cleanly supports both.
+2. **`HummingBackend` & `LayerConfig`**: Does the minimal single-ABC contract and adding optional hashable `backend` / `backend_extra` fields on `LayerConfig` fit the codebase well?
+3. **`cuda-bindings` packaging**: Should making `cuda-bindings` optional in `pyproject.toml` land in Phase 1 or a separate follow-up PR?
 
-Once the direction is aligned, we are happy to submit a clean, minimal Phase 1 Draft PR along with the pure-PyTorch mock backend test suite and collaborate closely during review. Thanks again for creating such a great project!
+Happy to submit the Phase 1 Draft PR once aligned. Thanks for your time!
