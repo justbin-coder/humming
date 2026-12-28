@@ -5,13 +5,6 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from humming import dtypes
 from humming.device import DeviceInfo
-from humming.kernel.convert_weight import ConvertWeightKernel
-from humming.kernel.dequant_weight import DequantKernel
-from humming.kernel.pack_weight import PackWeightKernel
-from humming.kernel.process_mxfp4 import ProcessMxfp4W4A8Kernel
-from humming.kernel.quant_weight import QuantWeightKernel
-from humming.kernel.repack_weight import RepackWeightKernel
-from humming.kernel.unpack_weight import UnpackWeightKernel
 from humming.ops.utils import (
     _prepare_output,
     _prepare_output_arg,
@@ -49,6 +42,8 @@ def _convert_weight_op(
     outputs, returned_outputs = _prepare_output(outputs, output_shape, torch.int32, inputs.device)
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.convert_weight import ConvertWeightKernel
+
         kernel = ConvertWeightKernel(
             source_dtype=source_dtype, target_dtype=target_dtype, check_only=check_only
         )
@@ -71,6 +66,8 @@ def _dequant_weight_op(
     outputs, returned_outputs = _prepare_output(outputs, inputs.shape, torch.float32, inputs.device)
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.dequant_weight import DequantKernel
+
         kernel = DequantKernel()
         kernel(
             inputs=inputs,
@@ -96,6 +93,8 @@ def _pack_weight_op(inputs: torch.Tensor, outputs: torch.Tensor, num_bits: int) 
     outputs, returned_outputs = _prepare_output(outputs, output_shape, torch.int32, inputs.device)
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.pack_weight import PackWeightKernel
+
         kernel = PackWeightKernel(num_bits=num_bits, source_bits=inputs.element_size() * 8)
         kernel(inputs=inputs, outputs=outputs)
 
@@ -152,6 +151,8 @@ def _quant_weight_op(
     )
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.quant_weight import QuantWeightKernel
+
         kernel = QuantWeightKernel(
             source_dtype=source_dtype,
             target_dtype=target_dtype,
@@ -222,6 +223,8 @@ def _repack_weight_op(
     outputs, returned_outputs = _prepare_output(outputs, output_shape, torch.int32, device)
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.repack_weight import RepackWeightKernel
+
         kernel = RepackWeightKernel(
             weight_bits=weight_bits,
             activation_bits=activation_bits,
@@ -260,6 +263,8 @@ def _unpack_weight_op(inputs: torch.Tensor, outputs: torch.Tensor, num_bits: int
     outputs, returned_outputs = _prepare_output(outputs, output_shape, outputs.dtype, inputs.device)
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.unpack_weight import UnpackWeightKernel
+
         kernel = UnpackWeightKernel(num_bits=num_bits, target_bits=outputs.element_size() * 8)
         kernel(inputs=inputs, outputs=outputs)
 
@@ -290,6 +295,8 @@ def _process_mxfp4_w4a8_weight_op(
     outputs, returned_outputs = _prepare_output(outputs, inputs.shape, inputs.dtype, inputs.device)
 
     if not isinstance(inputs, FakeTensor):
+        from humming.kernel.process_mxfp4 import ProcessMxfp4W4A8Kernel
+
         kernel = ProcessMxfp4W4A8Kernel()
         kernel(inputs, outputs, delta_scale_offsets)
 

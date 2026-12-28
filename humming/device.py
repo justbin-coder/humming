@@ -6,14 +6,18 @@ from humming.utils.device import _get_device_info_extension
 
 
 def get_device_index(device: int | torch.device | None = None) -> int:
-    if device is None:
-        return torch.cuda.current_device()
     if isinstance(device, int):
         return device
+    if device is None:
+        from humming.backends.registry import get_default_backend
+
+        return get_default_backend().get_current_device_index()
     device = torch.device(device)
-    if device.index is None:
-        return torch.cuda.current_device()
-    return device.index
+    if device.index is not None:
+        return device.index
+    from humming.backends.registry import get_backend
+
+    return get_backend(device).get_current_device_index()
 
 
 class DeviceInfo:
@@ -22,16 +26,23 @@ class DeviceInfo:
     _value: Any
     _instances: ClassVar[dict[int | torch.device, "DeviceInfo"]] = {}
 
-    def __new__(cls, index: int | torch.device | None = None) -> "DeviceInfo":
+    def __new__(cls, index: int | torch.device | None = None) -> Any:
         if (instance := cls._instances.get(index)) is not None:
             return instance
-        if isinstance(index, torch.device) and index.type != "cuda":
-            raise ValueError(f"expected a CUDA device, got {index}")
         if index == -1:
             instance = super().__new__(cls)
             instance._index = -1
             instance._value = None
             return instance
+        if isinstance(index, torch.device) and index.type != "cuda":
+            from humming.backends.registry import get_backend
+
+            return get_backend(index).get_device_info(index)
+        if not isinstance(index, torch.device):
+            from humming.backends.registry import get_default_backend, is_builtin_cuda_backend
+
+            if not is_builtin_cuda_backend():
+                return get_default_backend().get_device_info(index)
 
         # Share one instance per device: torch.compile cannot trace the
         # extension constructor, but can read an existing instance.
@@ -69,6 +80,18 @@ class DeviceInfo:
     @property
     def index(self) -> int:
         return self._get_value().index
+
+    @property
+    def device_type(self) -> str:
+        return "cuda"
+
+    @property
+    def arch_id(self) -> str:
+        return f"sm{self.sm_version}"
+
+    @property
+    def supports_bfloat16(self) -> bool:
+        return self.sm_major >= 8
 
     @property
     def name(self) -> str:

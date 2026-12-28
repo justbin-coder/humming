@@ -302,6 +302,10 @@ class HummingWeightSchema(BaseWeightSchema):
 
         # Humming integer weights use offset-binary codes, even for signed source formats.
         weight = tensors["weight"]
+        from humming.backends.registry import is_builtin_cuda_backend_for_cuda
+
+        if not (weight.is_cuda and is_builtin_cuda_backend_for_cuda()):
+            return self, tensors
         weight_dtype = dtypes.FloatingPointType(
             num_bits=num_bits, exponent_bits=0, mantissa_bits=num_bits - 1
         )
@@ -464,11 +468,31 @@ class HummingInputSchema(BaseInputSchema):
         self,
         weight_schema: "HummingWeightSchema",
         param_dtype: torch.dtype | None = None,
+        *,
+        device: int | torch.device | None = None,
     ) -> bool:
-        return is_humming_schema_compatible(self, weight_schema, param_dtype)
+        return is_humming_schema_compatible(self, weight_schema, param_dtype, device=device)
 
 
 def is_humming_schema_compatible(
+    input_schema: HummingInputSchema,
+    weight_schema: HummingWeightSchema,
+    param_dtype: torch.dtype | None = None,
+    *,
+    device: int | torch.device | None = None,
+) -> bool:
+    from humming.backends.registry import get_backend
+
+    backend = get_backend(device)
+    return backend.is_schema_compatible(
+        input_schema,
+        weight_schema,
+        param_dtype=param_dtype,
+        device=device,
+    )
+
+
+def _is_cuda_humming_schema_compatible(
     input_schema: HummingInputSchema,
     weight_schema: HummingWeightSchema,
     param_dtype: torch.dtype | None = None,

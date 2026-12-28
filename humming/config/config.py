@@ -1,7 +1,8 @@
 import dataclasses
 import functools
+import json
 import math
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -32,6 +33,8 @@ def _cuda_compiler_version(compiler_cls):
 @dataclasses.dataclass(kw_only=True, unsafe_hash=True)
 class LayerConfig(BaseHummingConfig):
     sm_version: int | None = None
+    backend: str | None = None
+    backend_extra: str | None = None
 
     # shape config
     shape_n: int
@@ -108,7 +111,7 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def is_umma_supported(self):
-        if self.use_fused_e8m0_scale:
+        if self.use_fused_e8m0_scale or self.sm_version is None:
             return False
         if self.sm_version // 10 not in (10, 11):
             return False
@@ -154,6 +157,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def use_ldmatrix_dequant(self):
+        if self.sm_version is None:
+            return False
         has_int4_weight = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int4, dtypes.uint4)
         has_int2_weight = self.a_dtype == dtypes.int4 and self.b_dtype in (dtypes.int2, dtypes.uint2)
         has_supported_device = self.sm_version >= 75 and not current_device.is_ppu
@@ -170,6 +175,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def use_raw_weight(self):
+        if self.sm_version is None:
+            return False
         if self.a_dtype.num_bits == self.b_dtype.num_bits:
             return self.is_umma_supported or current_device.is_ppu
         has_native_mixed_activation = self.a_dtype in (
@@ -191,6 +198,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def use_flat_weight(self):
+        if self.sm_version is None:
+            return False
         if self.use_ldmatrix_dequant:
             return True
         has_same_width = self.a_dtype.num_bits == self.b_dtype.num_bits
@@ -218,7 +227,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def use_native_dequant(self):
-        assert self.sm_version is not None
+        if self.sm_version is None:
+            return False
         if self.use_raw_weight or self.use_flat_weight or self.sm_version // 10 == 9:
             return False
 
@@ -246,7 +256,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def mxmma_supported(self):
-        assert self.sm_version is not None
+        if self.sm_version is None:
+            return False
         if self.use_fused_e8m0_scale:
             return False
         if self.sm_version // 10 != 12:
@@ -286,7 +297,10 @@ class LayerConfig(BaseHummingConfig):
         return False
 
     def __post_init__(self):
-        if self.sm_version is None:
+        is_non_cuda_backend = self.backend is not None and self.backend != "cuda"
+        if isinstance(self.backend_extra, dict):
+            self.backend_extra = json.dumps(self.backend_extra, sort_keys=True)
+        if self.sm_version is None and not is_non_cuda_backend:
             self.sm_version = current_device.sm_version
 
         self.problem_shape = (0, self.shape_n, self.shape_k)
@@ -366,9 +380,10 @@ class LayerConfig(BaseHummingConfig):
         self._update_weight_scale_flags()
 
         has_e0m3_operand = dtypes.float4e0m3 in (self.a_dtype, self.b_dtype)
-        if self.sm_version // 10 in (10, 11) and self.use_block_scaled_mma and has_e0m3_operand:
+        is_umma_arch = self.sm_version is not None and self.sm_version // 10 in (10, 11)
+        if is_umma_arch and self.use_block_scaled_mma and has_e0m3_operand:
             assert self.mma_scale_group_size == 16, "E0M3 UMMA requires scale group size 16"
-        if self.has_input_scale_2:
+        if self.has_input_scale_2 and not is_non_cuda_backend:
             assert self.use_block_scaled_mma, f"{self.input_quant_mode.value} requires block-scaled MMA"
         if self.use_block_scaled_mma and self.is_group_weight_scale and self.input_scale_group_size > 0:
             assert self.input_scale_group_size == self.weight_scale_group_size
@@ -433,7 +448,8 @@ class LayerConfig(BaseHummingConfig):
             has_packed_k_operands = self.a_dtype.num_bits == 8 and self.b_dtype.num_bits % 2 == 0
             has_packed_k_input_scale = self.input_scale_group_size == 0 or self.input_scale_group_size >= 128
             can_use_packed_k = (
-                self.sm_version // 10 == 9
+                self.sm_version is not None
+                and self.sm_version // 10 == 9
                 and not self.use_raw_weight
                 and not self.use_flat_weight
                 and has_packed_k_operands
@@ -445,7 +461,9 @@ class LayerConfig(BaseHummingConfig):
                 prefer_packed_k = self.weight_scale_group_size == 128
             self.use_packed_k_layout = can_use_packed_k and prefer_packed_k
         elif self.use_packed_k_layout:
-            assert self.sm_version // 10 == 9, "use_packed_k_layout requires SM90"
+            assert self.sm_version is not None and self.sm_version // 10 == 9, (
+                "use_packed_k_layout requires SM90"
+            )
             assert not (self.use_raw_weight or self.use_flat_weight), (
                 "raw/flat weights do not use packed-K layout"
             )
@@ -475,7 +493,19 @@ class LayerConfig(BaseHummingConfig):
             raise AttributeError(f"Instance is frozen, cannot set {name}")
         super().__setattr__(name, value)
 
+    def get_backend_extra(self) -> dict[str, Any]:
+        if not self.backend_extra:
+            return {}
+        return json.loads(self.backend_extra)
+
     def check_device(self, device: int | torch.device) -> None:
+        if self.backend is not None and self.backend != "cuda":
+            from humming.backends.registry import get_backend_by_name
+
+            backend = get_backend_by_name(self.backend)
+            backend.check_device(self, device)
+            return
+
         actual_sm = DeviceInfo(device).sm_version
         if actual_sm != self.sm_version:
             raise RuntimeError(
@@ -510,6 +540,8 @@ class LayerConfig(BaseHummingConfig):
     def should_apply_bs_on_c(self):
         if self.use_fused_e8m0_scale:
             return False
+        if self.sm_version is None:
+            return self.weight_scale_group_size == 0
         if self.use_block_scaled_mma and self.sm_version // 10 == 12:
             return self.is_channel_weight_scale
         if current_device.is_ppu:

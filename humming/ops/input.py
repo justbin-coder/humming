@@ -2,8 +2,8 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from humming import dtypes
+from humming.backends.registry import get_backend_for_device_type, is_builtin_cuda_backend_for_cuda
 from humming.config import ActivationType, ProcessInputLayoutType, ProcessInputProblemConfig
-from humming.kernel.process_input import ProcessInputKernel
 from humming.ops.utils import init_humming_launcher, register_op
 from humming.tune.process_input import get_process_input_tuning_intervals
 from humming.utils.math import round_up
@@ -169,6 +169,8 @@ def _prepare_process_input_op(
                 tuning_intervals = get_process_input_tuning_intervals(config, use_pdl)
                 configs = torch.empty((len(tuning_intervals) * 4,), dtype=torch.int64, device="cpu")
             else:
+                from humming.kernel.process_input import ProcessInputKernel
+
                 family_key = (inputs.device.index, config, use_pdl)
                 configs = ProcessInputKernel._str2kernel_cache.get(family_key)
                 if configs is None:
@@ -211,6 +213,72 @@ def process_input(
     Normal layout applies the same valid-token bound to input row indices.
     Omitting num_valid_tokens makes all in-range targets valid.
     """
+    if inputs.is_cuda and is_builtin_cuda_backend_for_cuda():
+        return _cuda_process_input(
+            inputs=inputs,
+            outputs=outputs,
+            quant_mode=quant_mode,
+            quant_dtype=quant_dtype,
+            quant_group_size=quant_group_size,
+            group_scales=group_scales,
+            group_scale_dtype=group_scale_dtype,
+            token_scales=token_scales,
+            activation_type=activation_type,
+            activation_impl=activation_impl,
+            hadamard_block_size=hadamard_block_size,
+            layout=layout,
+            expert_tokens=expert_tokens,
+            scatter_idx=scatter_idx,
+            num_valid_tokens=num_valid_tokens,
+            zero_invalid=zero_invalid,
+            use_m_major_input_scale=use_m_major_input_scale,
+            use_pdl=use_pdl,
+        )
+
+    backend = get_backend_for_device_type(inputs.device.type)
+    return backend.process_input(
+        inputs=inputs,
+        outputs=outputs,
+        quant_mode=quant_mode,
+        quant_dtype=quant_dtype,
+        quant_group_size=quant_group_size,
+        group_scales=group_scales,
+        group_scale_dtype=group_scale_dtype,
+        token_scales=token_scales,
+        activation_type=activation_type,
+        activation_impl=activation_impl,
+        hadamard_block_size=hadamard_block_size,
+        layout=layout,
+        expert_tokens=expert_tokens,
+        scatter_idx=scatter_idx,
+        num_valid_tokens=num_valid_tokens,
+        zero_invalid=zero_invalid,
+        use_m_major_input_scale=use_m_major_input_scale,
+        use_pdl=use_pdl,
+    )
+
+
+def _cuda_process_input(
+    inputs: torch.Tensor,
+    *,
+    outputs: torch.Tensor | None = None,
+    quant_mode: str = "none",
+    quant_dtype: str | None = None,
+    quant_group_size: int | None = None,
+    group_scales: torch.Tensor | None = None,
+    group_scale_dtype: str | None = None,
+    token_scales: torch.Tensor | None = None,
+    activation_type: str = "none",
+    activation_impl: str | None = None,
+    hadamard_block_size: int | None = None,
+    layout: str = "normal",
+    expert_tokens: torch.Tensor | None = None,
+    scatter_idx: torch.Tensor | None = None,
+    num_valid_tokens: torch.Tensor | None = None,
+    zero_invalid: bool = False,
+    use_m_major_input_scale: bool = False,
+    use_pdl: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     options = dict(
         quant_mode=quant_mode,
         quant_dtype=quant_dtype,

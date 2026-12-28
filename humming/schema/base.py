@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
+from humming.backends.registry import get_backend
 from humming.utils.math import ceil_div, round_up
 
 if TYPE_CHECKING:
@@ -131,7 +132,7 @@ class BaseWeightSchema:
     ) -> tuple["HummingWeightSchema", dict[str, torch.Tensor]]:
         if not allow_inplace:
             tensors = tensors.copy()
-        with torch.cuda.device(device):
+        with get_backend(device).device_context(device):
             schema, output_tensors = self._convert_humming(
                 tensors,
                 shape_n_stacks,
@@ -323,7 +324,7 @@ class BaseInputSchema:
     ) -> tuple["HummingInputSchema", dict[str, torch.Tensor]]:
         if not allow_inplace:
             tensors = tensors.copy()
-        with torch.cuda.device(device):
+        with get_backend(device).device_context(device):
             return self._convert_humming(
                 tensors,
                 shape_n_stacks,

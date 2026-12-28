@@ -4,7 +4,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from humming import dtypes
-from humming.kernel.humming import HummingKernel
+from humming.backends.registry import get_backend_for_device_type, is_builtin_cuda_backend_for_cuda
 from humming.ops.launcher import launch_kernel
 from humming.ops.utils import _should_use_torch_op, init_humming_launcher, register_op
 
@@ -28,6 +28,10 @@ def _prepare_kernels_op(
 ) -> torch.Tensor:
     device = device_guard.device
     if isinstance(device_guard, FakeTensor):
+        if device.type != "cuda":
+            return torch.empty((4,), dtype=torch.int64, device="cpu")
+        from humming.kernel.humming import HummingKernel
+
         with torch.cuda.device(device):
             init_humming_launcher()
             _, _, tuning_obj = HummingKernel._resolve_configs(
@@ -39,6 +43,8 @@ def _prepare_kernels_op(
         num_configs = len(tuning_obj) if isinstance(tuning_obj, list) else 1
         return torch.empty((num_configs * 4,), dtype=torch.int64, device="cpu")
 
+    from humming.kernel.humming import HummingKernel
+
     return HummingKernel.prepare_kernels(layer_config, compute_config, tuning_config, device)
 
 
@@ -47,7 +53,7 @@ def humming_gemm(
     layer_config: str,
     inputs: torch.Tensor,
     weight: torch.Tensor,
-    weight_scale: torch.Tensor,
+    weight_scale: torch.Tensor | None,
     weight_scale_2: torch.Tensor | None = None,
     compute_config: str | None = None,
     tuning_config: str | None = None,
@@ -69,6 +75,76 @@ def humming_gemm(
     The layer configuration determines the numerical scale format. Packed scales
     have shape (rows, packed_groups), or (packed_groups, padded_rows) for m-major.
     """
+    if inputs.is_cuda and is_builtin_cuda_backend_for_cuda():
+        assert weight_scale is not None, "weight_scale is required (a lone scale also rides this slot)"
+        return _cuda_humming_gemm(
+            layer_config=layer_config,
+            inputs=inputs,
+            weight=weight,
+            weight_scale=weight_scale,
+            weight_scale_2=weight_scale_2,
+            compute_config=compute_config,
+            tuning_config=tuning_config,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            zero_point=zero_point,
+            bias=bias,
+            outputs=outputs,
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=num_tokens_padded,
+            expert_layout=expert_layout,
+            locks=locks,
+            top_k=top_k,
+            valid_shape_m=valid_shape_m,
+        )
+
+    backend = get_backend_for_device_type(inputs.device.type)
+    return backend.gemm(
+        layer_config=layer_config,
+        inputs=inputs,
+        weight=weight,
+        weight_scale=weight_scale,
+        weight_scale_2=weight_scale_2,
+        compute_config=compute_config,
+        tuning_config=tuning_config,
+        input_scale=input_scale,
+        input_scale_2=input_scale_2,
+        zero_point=zero_point,
+        bias=bias,
+        outputs=outputs,
+        sorted_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_tokens_padded=num_tokens_padded,
+        expert_layout=expert_layout,
+        locks=locks,
+        top_k=top_k,
+        valid_shape_m=valid_shape_m,
+    )
+
+
+def _cuda_humming_gemm(
+    *,
+    layer_config: str,
+    inputs: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor | None = None,
+    compute_config: str | None = None,
+    tuning_config: str | None = None,
+    input_scale: torch.Tensor | None = None,
+    input_scale_2: torch.Tensor | None = None,
+    zero_point: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    outputs: torch.Tensor | None = None,
+    sorted_ids: torch.Tensor | None = None,
+    expert_ids: torch.Tensor | None = None,
+    num_tokens_padded: torch.Tensor | None = None,
+    expert_layout: torch.Tensor | None = None,
+    locks: torch.Tensor | None = None,
+    top_k: int = 1,
+    valid_shape_m: int = 0,
+) -> torch.Tensor:
     use_ops = _should_use_torch_op(inputs)
     if use_ops:
         if outputs is None:

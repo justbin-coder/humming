@@ -165,6 +165,49 @@ def get_heuristics_config(
     gemm_type: str | GemmType | None = "dense",
     device: int | torch.device | None = None,
 ):
+    from humming.backends.cuda import CudaBackend
+    from humming.backends.registry import get_backend
+
+    backend_name = (
+        layer_config.backend if isinstance(layer_config, LayerConfig) else layer_config.get("backend")
+    )
+    backend = get_backend(device, backend_name=backend_name)
+    if isinstance(backend, CudaBackend):
+        return _get_cuda_heuristics_config(
+            layer_config=layer_config,
+            shape_m=shape_m,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            use_m_major_input_scale=use_m_major_input_scale,
+            gemm_type=gemm_type,
+            device=device,
+        )
+
+    with backend.device_context(device):
+        if isinstance(layer_config, dict):
+            layer_config = LayerConfig(**layer_config)
+        check_target = device if device is not None else backend.get_current_device_index()
+        layer_config.check_device(check_target)
+        return backend.get_heuristics_config(
+            layer_config=layer_config,
+            shape_m=shape_m,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            use_m_major_input_scale=use_m_major_input_scale,
+            gemm_type=gemm_type,
+            device=device,
+        )
+
+
+def _get_cuda_heuristics_config(
+    layer_config: LayerConfig | dict,
+    shape_m: int | None = None,
+    use_f16_accum: bool = False,
+    use_batch_invariant: bool = False,
+    use_m_major_input_scale: bool = False,
+    gemm_type: str | GemmType | None = "dense",
+    device: int | torch.device | None = None,
+):
     device_index = get_device_index(device)
     # Backend heuristics inspect the test environment; keep their cache entries separate.
     default_test_source = "heuristic" if "PYTEST_CURRENT_TEST" in os.environ else ""

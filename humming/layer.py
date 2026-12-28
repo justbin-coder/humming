@@ -6,9 +6,9 @@ from typing import Any
 
 import torch
 
-from humming import dtypes, ops
+from humming import dtypes
+from humming.backends.registry import get_default_backend
 from humming.config import GemmType, LayerConfig
-from humming.device import current_device
 from humming.forward import humming_forward, may_process_input, may_quant_input
 from humming.schema import BaseInputSchema, BaseWeightSchema, HummingInputSchema, HummingWeightSchema
 from humming.schema.quark import QuarkWeightSchema, parse_quark_tensor_config
@@ -21,6 +21,14 @@ from humming.transform import (
     transform_humming_tensors,
 )
 from humming.tune import get_heuristics_config
+
+
+def _infer_module_device(module: torch.nn.Module) -> torch.device | None:
+    cuda_device = next((param.device for param in module.parameters() if param.is_cuda), None)
+    if cuda_device is not None:
+        return cuda_device
+    backend = get_default_backend()
+    return next((param.device for param in module.parameters() if backend.is_backend_tensor(param)), None)
 
 
 @dataclasses.dataclass(kw_only=True, unsafe_hash=True)
@@ -101,7 +109,7 @@ class HummingLayerMethod:
         tensors: dict[str, torch.Tensor] | None = None,
         allow_inplace: bool = False,
     ) -> HummingLayerMeta:
-        device = next((param.device for param in layer.parameters() if param.is_cuda), None)
+        device = _infer_module_device(layer)
         config = prepare_layer_config(
             shape_n=shape_n,
             shape_k=shape_k,
@@ -163,7 +171,7 @@ class HummingLayerMethod:
         gemm_type: GemmType | str = GemmType.DENSE,
         sublayer_name: str = "",
     ) -> list[Any]:
-        device = next((param.device for param in layer.parameters() if param.is_cuda), None)
+        device = _infer_module_device(layer)
         return get_heuristics_config(
             layer_config=cls._get_meta(layer, sublayer_name),
             use_f16_accum=use_f16_accum,
@@ -189,8 +197,9 @@ class HummingLayerMethod:
             if key.startswith(prefix)
         }
 
-        meta, tensors = prepare_fp16_e8m0_scale(meta, tensors)
-        layer.humming_metas[sublayer_name] = meta
+        if meta.backend in (None, "cuda"):
+            meta, tensors = prepare_fp16_e8m0_scale(meta, tensors)
+            layer.humming_metas[sublayer_name] = meta
         outputs = transform_humming_tensors(
             meta,
             tensors,
@@ -339,7 +348,8 @@ class HummingLayer(torch.nn.Module):
         if self.torch_dtype is None:
             self.torch_dtype = torch.get_default_dtype()
             if self.torch_dtype not in [torch.float16, torch.bfloat16]:
-                self.torch_dtype = torch.bfloat16 if current_device.sm_major >= 8 else torch.float16
+                supports_bf16 = get_default_backend().get_device_info().supports_bfloat16
+                self.torch_dtype = torch.bfloat16 if supports_bf16 else torch.float16
         assert self.torch_dtype in [torch.float16, torch.bfloat16], self.torch_dtype
 
         self.input_config = self.input_config or {}
@@ -388,9 +398,8 @@ class HummingLayer(torch.nn.Module):
             setattr(self, name, param)
 
         # Stream-K synchronization state must not be shared between layers:
-        # separate layers may execute concurrently on different CUDA streams.
-        device = torch.cuda.current_device()
-        locks = torch.zeros((ops.get_stream_k_locks_numel(device),), dtype=torch.int32, device=device)
+        # separate layers may execute concurrently on different streams.
+        locks = get_default_backend().create_locks()
         self.register_buffer("locks", locks)
 
     @property
@@ -586,7 +595,7 @@ class HummingLayer(torch.nn.Module):
 
     def transform(self, allow_inplace: bool = False):
         assert self.torch_dtype is not None
-        device = next((param.device for param in self.parameters() if param.is_cuda), None)
+        device = _infer_module_device(self)
         input_schema = self.input_schema.to_humming_schema(self.torch_dtype)
         input_dtype = input_schema.a_dtype
         convert_symmetric_integer = input_dtype is None or input_dtype.is_floating_point_type
@@ -673,7 +682,8 @@ class HummingLayer(torch.nn.Module):
         )
         self._humming_metas = {}
 
-        self.humming_config, tensors = prepare_fp16_e8m0_scale(self.humming_config, tensors)
+        if self.humming_config.backend in (None, "cuda"):
+            self.humming_config, tensors = prepare_fp16_e8m0_scale(self.humming_config, tensors)
         tensors = transform_humming_tensors(self.humming_config, tensors, allow_inplace=allow_inplace)
         for name, tensor in tensors.items():
             setattr(self, name, torch.nn.Parameter(tensor, requires_grad=False))

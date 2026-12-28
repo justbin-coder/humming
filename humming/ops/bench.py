@@ -1,11 +1,12 @@
-import triton
-
 from humming import dtypes
 from humming.device import current_device
-from humming.kernel.tops_bench import TopsBenchKernel
 
 
 def tops_bench(dtype: str, mma_type: str | None = None, use_f16_accum: bool = False) -> float:
+    import triton
+
+    from humming.kernel.tops_bench import TopsBenchKernel
+
     if mma_type is None:
         mma_type = "wgmma" if current_device.sm_major == 9 else "mma"
 

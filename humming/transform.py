@@ -4,8 +4,9 @@ import warnings
 import torch
 
 from humming import dtypes, ops
+from humming.backends.registry import get_backend
 from humming.config import LayerConfig, WeightScale2Type, WeightScaleType
-from humming.device import DeviceInfo, current_device
+from humming.device import current_device
 from humming.schema import HummingInputSchema, HummingWeightSchema
 from humming.utils.math import ceil_div, round_up
 from humming.utils.weight import decode_e5m3_scale
@@ -64,12 +65,14 @@ def prepare_layer_config(
     tensors: dict[str, torch.Tensor] | None = None,
     allow_inplace: bool = False,
 ) -> LayerConfig:
-    info = DeviceInfo(device)
-    sm_version = info.sm_version
+    backend = get_backend(device)
+    info = backend.get_device_info(device)
+    is_cuda_backend = backend.name == "cuda"
+    sm_version = info.sm_version if is_cuda_backend else None
     if torch_dtype is None:
         torch_dtype = torch.get_default_dtype()
         if torch_dtype not in [torch.float16, torch.bfloat16]:
-            torch_dtype = torch.bfloat16 if info.sm_major >= 8 else torch.float16
+            torch_dtype = torch.bfloat16 if info.supports_bfloat16 else torch.float16
 
     f16_dtype = dtypes.DataType.from_torch_dtype(torch_dtype)
     pad_shape_n = round_up(shape_n, pad_n_to_multiple) - shape_n
@@ -110,6 +113,7 @@ def prepare_layer_config(
 
     config_kwargs = dict(
         sm_version=sm_version,
+        backend=None if is_cuda_backend else backend.name,
         a_dtype=input_schema.a_dtype or f16_dtype,
         b_dtype=b_dtype,
         bs_dtype=weight_schema.bs_dtype or f16_dtype,
@@ -131,7 +135,7 @@ def prepare_layer_config(
         is_fp_zero_point=weight_schema.is_fp_zero_point,
     )
     config = LayerConfig(**config_kwargs)
-    if config.use_fused_e8m0_scale and tensors is not None:
+    if is_cuda_backend and config.use_fused_e8m0_scale and tensors is not None:
         config = fit_fused_e8m0_scale_range(config, config_kwargs, tensors)
     return config
 
@@ -196,7 +200,8 @@ def prepare_and_transform_humming_tensors(
         tensors=tensors,
         allow_inplace=allow_inplace,
     )
-    config, tensors = prepare_fp16_e8m0_scale(config, tensors)
+    if config.backend in (None, "cuda"):
+        config, tensors = prepare_fp16_e8m0_scale(config, tensors)
     return config, transform_humming_tensors(config, tensors, allow_inplace=allow_inplace)
 
 
@@ -698,6 +703,28 @@ def transform_humming_bias(bias: torch.Tensor) -> torch.Tensor:
 
 
 def transform_humming_tensors(
+    config: LayerConfig,
+    tensors: dict[str, torch.Tensor],
+    already_padded: bool = False,
+    allow_inplace: bool = False,
+) -> dict[str, torch.Tensor]:
+    if config.backend is not None and config.backend != "cuda":
+        backend = get_backend(backend_name=config.backend)
+        return backend.transform_tensors(
+            config,
+            tensors,
+            already_padded=already_padded,
+            allow_inplace=allow_inplace,
+        )
+    return _transform_cuda_humming_tensors(
+        config,
+        tensors,
+        already_padded=already_padded,
+        allow_inplace=allow_inplace,
+    )
+
+
+def _transform_cuda_humming_tensors(
     config: LayerConfig,
     tensors: dict[str, torch.Tensor],
     already_padded: bool = False,

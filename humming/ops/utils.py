@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Callable
 
 import torch
-import torch.utils.cpp_extension
 from filelock import FileLock
 from torch._subclasses.fake_tensor import FakeTensor
 
@@ -115,6 +114,13 @@ def _should_use_torch_op(inputs: torch.Tensor) -> bool:
 
 def _select_output(outputs: torch.Tensor, returned_outputs: torch.Tensor) -> torch.Tensor:
     return outputs if outputs.nelement() > 0 else returned_outputs
+
+
+def get_op_library(lib_name: str = "humming") -> torch.library.Library:
+    """Return the shared torch.library.Library fragment for custom backend op registration."""
+    if lib_name not in _libs:
+        _libs[lib_name] = torch.library.Library(lib_name, "FRAGMENT")
+    return _libs[lib_name]
 
 
 def register_op(
@@ -252,7 +258,9 @@ def init_humming_launcher():
             define_flag = "/D" if jit_utils.IS_WINDOWS else "-D"
             extra_cflags.append(f"{define_flag}TORCH_TARGET_VERSION=0x020B000000000000")
 
-        torch.utils.cpp_extension.load(
+        from torch.utils import cpp_extension
+
+        cpp_extension.load(
             name="humming_launcher",
             sources=[filename],
             extra_include_paths=list(cuda_env["include_paths"]),
@@ -267,6 +275,8 @@ def init_humming_launcher():
 
 def build_humming_launcher_in_bg():
     if os.getenv("HUMMING_DISABLE_PARALLEL_BUILD", "0") == "1":
+        return None
+    if not torch.cuda.is_available():
         return None
     use_torch_stable_api = _resolve_use_torch_stable_api()
     has_usable_precompiled_launcher = (
