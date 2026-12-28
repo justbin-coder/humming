@@ -1,20 +1,20 @@
-# [RFC] 多加速器后端抽象与轻量化主干（In-Tree）后端支持方案
+# [RFC] 基于极简后端抽象支持 Ascend NPU（950）
 
 ## 1. 概述
 
-首先感谢蚂蚁集团与 vLLM 社区团队打造并开源了 **`humming`**——约 500 KB 的 JIT Wheel、清晰的 8-bit 以下 `dtypes` 体系、统一的 `humming.schema.*` 层以及与 `vLLM` 的无缝集成，使其成为量化推理的极佳底座。
+感谢团队开源 **`humming`**——约 500 KB 的 JIT Wheel、8-bit 以下 `dtypes` 体系与统一的 `humming.schema.*` 层，让量化 GEMM 接入非常干净高效。
 
-当前仅有少量顶层 Python 入口直接隐含了 CUDA 假设。本 RFC 提议分两步演进：
-1. **Phase 1**：引入一层极薄、零开销的 Python `HummingBackend` 抽象解耦上述入口（同时服务 **ROCm**、**Ascend**、**XPU** 及后续加速器，所有 CUDA 内核一行不动）。
-2. **Phase 2**：在主干新增轻量化、纯 Python 的 **In-Tree** 后端 `humming/backends/ascend/` 以支持 **Ascend 950**（通过可选依赖 `pip install "humming-kernels[ascend]"` 安装，零 Wheel 膨胀，并由专属维护者与 CI 保障）；若维护者更偏好仓外模式，也可无缝通过 `entry_points` 落地。
+我们希望为 `humming` 贡献 **Ascend NPU（Ascend 950）** 支持。为了在不改动任何 CUDA 代码、不膨胀默认 Wheel 的前提下完成接入，我们提议分两阶段推进：
+1. **Phase 1**：引入一层极简 Python `HummingBackend` 抽象，解耦少量顶层 CUDA 假设（所有 CUDA 内核与热路径一行不动）。
+2. **Phase 2**：在主干合入纯 Python 的 **In-Tree** 后端 `humming/backends/ascend/` 以支持 Ascend 950（基于 `ascend-catlass-dsl`，声明为可选依赖 `pip install "humming-kernels[ascend]"`，配套专属维护者与 CI）；若维护者更倾向仓外模式，也可直接通过 `entry_points` 落地。
 
 ---
 
-## 2. 当前源码耦合点
+## 2. 当前 CUDA 耦合点
 
-目前仅有少量顶层 Python 路径硬编码了 CUDA 假设：
+要让 Ascend NPU 这类非 CUDA 设备跑通 `humming` 现有公开 API（`dtypes`、`schema.*`、`transform`、`tune`、`forward`、`layer`），目前只有少量顶层 Python 路径直接隐含了 CUDA 假设：
 
-- **设备与 Schema**：`humming/device.py` 拒绝 `device.type != "cuda"`；`schema/base.py` 直接调用 `torch.cuda.device(device)`；`schema/humming.py` 直接查询 NVIDIA SM 能力表并调用 CUDA 专属的 `ops.convert_weight`。
+- **设备与 Schema**：`humming/device.py` 拒绝 `device.type != "cuda"`；`schema/base.py` 直接调用 `torch.cuda.device(device)`；`schema/humming.py` 直接查 NVIDIA SM 表并调用 CUDA 专属的 `ops.convert_weight`。
 - **配置、转换与调优**：`LayerConfig` 默认假定整型 `sm_version` 与 `current_device.is_ppu`；`transform.py` 与 `tune/__init__.py` 直接分发至 CUDA/PPU 排布与启发式表。
 - **算子与导入路径**：`ops/gemm.py`、`ops/input.py`、`ops/utils.py` 与 `layer.py` 默认假定 CUDA 张量与 `dispatch_key="CUDA"`；同时 `ops/{bench,gemm,input,weight}.py` 在 `import humming` 时即顶层硬导入 `triton` 与 `humming.kernel.*`（依赖 `cuda-bindings`）。
 
@@ -23,9 +23,9 @@
 ## 3. 设计原则与非目标
 
 - **对 CUDA 零影响**：`humming/include/**`、`humming/csrc/**`、`humming/jit/**`、`humming/kernel/**` 与 `humming/tune/sm*.py` **100% 一行不动**。CUDA 热路径仅保留一次常量折叠后的快速分支检查，零额外开销，C++ 生成代码字节级完全一致。
-- **默认 Wheel 零膨胀**：核心包 `humming-kernels` 不引入任何非 CUDA 必选依赖。由于拟贡献的 Ascend 950 后端基于 `ascend-catlass-dsl` 以纯 Python 编写，`humming/backends/ascend/` 仅增加轻量化 Python 文件（无 C++/二进制产物），运行时依赖严格收敛在可选 extra `[ascend]` 中。
-- **完整兼容 `torch.compile(fullgraph=True)` 与 `FakeTensor`**：后端解析均经 `@torch.compiler.assume_constant_result` 折叠；`LayerConfig` 保持可哈希且对 Dynamo 透明。
-- **非目标（Non-Goal）**：不做底层微架构抽象（不跨硬件统一 `TMA`、`WGMMA`/`UMMA`、`cubin` Patch 或 NVRTC/NVCC 编译链）。各后端完全自治其原生内核模板、JIT 缓存与调优策略。
+- **默认 Wheel 零膨胀**：核心包 `humming-kernels` 不增加任何非 CUDA 必选依赖。由于 Ascend 950 算子基于 `ascend-catlass-dsl` 以纯 Python 编写，`humming/backends/ascend/` 仅包含轻量化 Python 文件（无 C++ 编译或二进制产物），运行时依赖严格收敛在可选 extra `[ascend]` 中。
+- **完整兼容 `torch.compile(fullgraph=True)` 与 `FakeTensor`**：后端查找均经 `@torch.compiler.assume_constant_result` 折叠；`LayerConfig` 保持可哈希且对 Dynamo 透明。
+- **非目标（Non-Goal）**：不做底层微架构统一（不跨硬件抽象 `TMA`、`WGMMA`/`UMMA`、`cubin` Patch 或 NVRTC/NVCC 编译链）。昇腾侧在 `humming/backends/ascend/` 内完全自治其原生内核模板、JIT 缓存与调优启发式。
 
 ---
 
@@ -41,13 +41,13 @@
 │  • dtypes、schema.*、LayerConfig（新增可选 backend 字段）       │
 │  • humming.backends.registry（主干内置 + 可选 entry_points）    │
 └──────────────────┬───────────────────────────┬────────────────┘
-                   │ cuda                      │ npu / rocm / xpu
+                   │ cuda                      │ npu (Ascend 950)
                    ▼                           ▼
 ┌────────────────────────────────┐ ┌────────────────────────────┐
-│ humming/backends/cuda.py       │ │ humming/backends/<target>/ │
+│ humming/backends/cuda.py       │ │ humming/backends/ascend/   │
 │ • 封装现有 CUDA 执行路径        │ │   （或 entry_points 插件）  │
-│ • 既有 .cuh / JIT 一行不动      │ │ • 原生设备信息 / 能力校验    │
-└────────────────────────────────┘ │ • 原生权重重排 / JIT 引擎    │
+│ • 既有 .cuh / JIT 一行不动      │ │ • 950 DeviceInfo 与能力表  │
+└────────────────────────────────┘ │ • CATLASS DSL JIT 与缓存   │
                                    └────────────────────────────┘
 ```
 
@@ -57,9 +57,9 @@
 
 ```python
 class HummingBackend(ABC):
-    name: str          # 例如 "cuda"、"ascend"、"rocm"
+    name: str          # 例如 "cuda"、"ascend"
     device_type: str   # 对应 torch.device.type（"cuda"、"npu" 等）
-    priority: int = 0  # 用于同 device_type 消歧（例如 ROCm HIP 与 CUDA）
+    priority: int = 0  # 必要时用于同 device_type 消歧
 
     @classmethod
     def is_available(cls) -> bool: ...
@@ -123,7 +123,7 @@ class HummingBackend(ABC):
 
 ## 5. 分阶段 PR 计划（Phase 1 原型已实测通过）
 
-### Phase 1 PR — 仅合入后端抽象层（7 处局部改造）
+### Phase 1 PR — 极简后端抽象层（7 处局部改造）
 
 | # | 涉及文件 | 最小改动内容 |
 |---|---|---|
@@ -133,20 +133,20 @@ class HummingBackend(ABC):
 | 4 | `humming/config/config.py`、`humming/transform.py` | 在 `LayerConfig` 上新增可选、可哈希的 `backend: str \| None` 与 `backend_extra: str \| None`（排序 JSON 字符串）；在 `sm_version is None` 时保护 CUDA SM 属性（CUDA C++ 代码生成字节级不变）；分发非 CUDA `transform_humming_tensors`。 |
 | 5 | `humming/tune/__init__.py` | 非 CUDA 设备的 `get_heuristics_config(...)` 分发至 `backend.get_heuristics_config(...)`。 |
 | 6 | `humming/ops/{utils,gemm,input,weight,bench}.py`、`humming/layer.py` | 暴露 `get_op_library()` 以支持 `PrivateUse1` 注册；按需懒加载 `triton`、`cpp_extension` 与 `humming.kernel.*`；无 CUDA 时跳过 `build_humming_launcher_in_bg()`；分发非 CUDA `humming_gemm` / `process_input` / `HummingLayer`。 |
-| 7 | `tests/test_backend_abstraction.py` *(新增)* | 纯 PyTorch CPU `MockBackend` 单测套件（共 8 项，无需 GPU/NPU/CUDA 头文件）：覆盖懒加载 `entry_points`、ROCm/CUDA 优先级回退、`LayerConfig` 哈希性与 CUDA C++ 代码生成一致性、`HummingLayer` + `humming_forward`、`FakeTensor` 及 `torch.compile(fullgraph=True)`。 |
+| 7 | `tests/test_backend_abstraction.py` *(新增)* | 纯 PyTorch CPU `MockBackend` 单测套件（共 8 项，无需 GPU/NPU/CUDA 头文件）：覆盖懒加载 `entry_points`、优先级回退、`LayerConfig` 哈希性与 CUDA C++ 代码生成一致性、`HummingLayer` + `humming_forward`、`FakeTensor` 及 `torch.compile(fullgraph=True)`。 |
 
 ### Phase 2 PR — Ascend 950 后端（`humming/backends/ascend/`）
-- 合入纯 Python 的 Ascend 950 后端（首期覆盖 Dense GEMM：`MXFP4×MXFP8`、`MXFP8×MXFP8`、`W4A8`、`W4A16`、`HiFloat8`，随后扩展至 MoE），配套可选依赖 `[ascend]` 与专属 CI 覆盖。
-- *（可选跟进）*：在 `pyproject.toml` 中将 `cuda-bindings` 设为条件/可选依赖，方便非 CUDA 环境安装。
+- 合入纯 Python 的 Ascend 950 后端（首期覆盖 Dense GEMM：`MXFP4×MXFP8`、`MXFP8×MXFP8`、`W4A8`、`W4A16`、`HiFloat8`，随后扩展至 MoE），底层基于可选依赖 `[ascend]`（`ascend-catlass-dsl`）并配套 950 专属 CI 覆盖。
+- *（可选跟进）*：在 `pyproject.toml` 中将 `cuda-bindings` 设为条件/可选依赖，方便非 CUDA 主机干净安装 `humming-kernels`。
 
 ---
 
 ## 6. 向维护者确认的 3 个问题
 
-在提交 Phase 1 Draft PR（原型已完成且 8 项 CPU 单测全绿）前，希望能快速确认以下 3 点：
+在提交 Phase 1 Draft PR（原型已完成且 8 项 CPU 单测全绿）前，希望能确认以下 3 点：
 
-1. **In-Tree 与 Out-of-Tree 倾向**：是否欢迎纯 Python 的**主干原生（In-Tree）** `humming/backends/ascend/`（依赖全可选、零 Wheel 膨胀、专属维护者与 CI 保障），还是更倾向通过 `entry_points` 走**仓外插件（Out-of-Tree）**？Phase 1 对两种方式均可干净支持。
-2. **`HummingBackend` 与 `LayerConfig`**：单一基类 `HummingBackend` 契约以及在 `LayerConfig` 上新增可选、可哈希的 `backend` / `backend_extra` 字段，是否契合代码库风格？
+1. **In-Tree 与 Out-of-Tree 倾向**：是否接受纯 Python 的**主干原生（In-Tree）** `humming/backends/ascend/`（依赖全可选、零 Wheel 膨胀、专属维护者与 950 CI 保障），还是更倾向通过 `entry_points` 将 Ascend 放在**仓外（Out-of-Tree）**？Phase 1 对两种方式均可干净支持。
+2. **`HummingBackend` 与 `LayerConfig`**：这个单一基类契约，以及在 `LayerConfig` 上新增可选、可哈希的 `backend` / `backend_extra` 字段，是否合理？
 3. **`cuda-bindings` 依赖处理**：将 `pyproject.toml` 中的 `cuda-bindings` 改为可选依赖，是合并在 Phase 1 PR 一并处理，还是拆成后续独立 PR 更合适？
 
-方向确认后我们即可提交 Phase 1 Draft PR，感谢宝贵时间！
+方向对齐后我们即可提交 Phase 1 Draft PR，谢谢！
