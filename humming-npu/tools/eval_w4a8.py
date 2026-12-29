@@ -24,6 +24,7 @@ if os.path.isdir(MX_DIR) and MX_DIR not in sys.path:
 import gen_data  # noqa: E402
 
 from humming_npu.kernels.w4a8_mxfp_tla import run_w4a8_mxfp_tla  # noqa: E402
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn  # noqa: E402
 
 
 def make_data(m: int, n: int, k: int, with_bias: bool, seed: int = 0):
@@ -33,6 +34,7 @@ def make_data(m: int, n: int, k: int, with_bias: bool, seed: int = 0):
     qa, sa, a_ref = gen_data.quantize_mx_fp8(a_f32, 1, torch.float8_e4m3fn)
     qb, sb, b_ref = gen_data.quantize_mx_fp4(b_f32, 0, "f4e2m1")
     weight_u8 = qb.contiguous().view(torch.uint8).npu()
+    weight_zn = pack_fp4_weight_to_zn(weight_u8)
     weight_scale_u8 = sb.contiguous().view(torch.uint8).transpose(0, 1).contiguous().npu()
     a_fp8 = qa.contiguous().npu()
     sa_u8 = sa.contiguous().view(torch.uint8).npu()
@@ -46,6 +48,7 @@ def make_data(m: int, n: int, k: int, with_bias: bool, seed: int = 0):
         "a_fp8": a_fp8,
         "sa_u8": sa_u8,
         "weight_u8": weight_u8,
+        "weight_zn": weight_zn,
         "weight_scale_u8": weight_scale_u8,
         "bias": bias_bf16,
         "ref": ref,
@@ -84,7 +87,7 @@ def run_jit(
     return run_w4a8_mxfp_tla(
         inputs=data["a_fp8"],
         input_scale=data["sa_u8"],
-        weight=data["weight_u8"],
+        weight=data["weight_zn"],
         weight_scale=data["weight_scale_u8"],
         bias=data["bias"] if with_bias else None,
         outputs=outputs,

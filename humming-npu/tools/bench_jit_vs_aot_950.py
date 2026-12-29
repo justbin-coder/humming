@@ -32,6 +32,7 @@ if os.path.isdir(MX_DIR) and MX_DIR not in sys.path:
 import gen_data  # noqa: E402
 
 from humming_npu.kernels.w4a8_mxfp_tla import run_w4a8_mxfp_tla  # noqa: E402
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn  # noqa: E402
 from humming_npu.tune.heuristics_950 import select_w4a8_tiling_for_m  # noqa: E402
 
 STANDARD_NK = [(4096, 4096), (7168, 4096), (1536, 7168)]
@@ -48,6 +49,7 @@ def make_w4a8_inputs(m: int, n: int, k: int, *, with_bias: bool = False, seed: i
     a_fp8 = qa.contiguous().npu()
     sa_u8 = sa.contiguous().view(torch.uint8).npu()
     weight_u8 = qb.contiguous().view(torch.uint8).npu()
+    weight_zn_i8 = pack_fp4_weight_to_zn(weight_u8)
     weight_scale_u8 = sb.contiguous().view(torch.uint8).transpose(0, 1).contiguous().npu()
     ref_f32 = (a_ref @ b_ref).to(torch.float32)
 
@@ -64,7 +66,7 @@ def make_w4a8_inputs(m: int, n: int, k: int, *, with_bias: bool = False, seed: i
         "sa_u8": sa_u8,
         "weight_u8": weight_u8,
         "weight_scale_u8": weight_scale_u8,
-        "weight_i8": weight_u8.view(torch.int8),
+        "weight_zn_i8": weight_zn_i8,
         "weight_scale_i8": weight_scale_u8.view(torch.int8),
         "bias_bf16": bias_bf16,
         "bias_f32": bias_f32,
@@ -124,8 +126,8 @@ def time_eager(fn, *, warmup: int = 5, iters: int = 20) -> dict[str, float]:
     }
 
 
-def time_npugraph(fn, *, calls: int = 10, warmup_reps: int = 3, reps: int = 10) -> float:
-    for _ in range(2):
+def time_npugraph(fn, *, calls: int = 30, warmup_reps: int = 5, reps: int = 15) -> float:
+    for _ in range(3):
         fn()
     torch.npu.synchronize()
     g = torch.npu.NPUGraph()
@@ -137,6 +139,7 @@ def time_npugraph(fn, *, calls: int = 10, warmup_reps: int = 3, reps: int = 10) 
     torch.npu.synchronize()
     samples: list[float] = []
     for _ in range(reps):
+        torch.npu.synchronize()
         s = torch.npu.Event(enable_timing=True)
         e = torch.npu.Event(enable_timing=True)
         s.record()
@@ -217,7 +220,7 @@ def eval_case(
         return run_w4a8_mxfp_tla(
             inputs=data["a_fp8"],
             input_scale=data["sa_u8"],
-            weight=data["weight_i8"],
+            weight=data["weight_zn_i8"],
             weight_scale=data["weight_scale_i8"],
             bias=data["bias_f32"] if with_bias else None,
             outputs=out_jit_buf,
@@ -386,7 +389,7 @@ def main() -> None:
             lambda: run_w4a8_mxfp_tla(
                 inputs=data["a_fp8"],
                 input_scale=data["sa_u8"],
-                weight=data["weight_i8"],
+                weight=data["weight_zn_i8"],
                 weight_scale=data["weight_scale_i8"],
                 outputs=out_buf,
                 output_dtype=torch.bfloat16,

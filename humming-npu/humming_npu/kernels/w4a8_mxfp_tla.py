@@ -20,6 +20,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from humming_npu.cache import SafeCatlassCompileCache, compute_cache_key, get_toolchain_version
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn
 from humming_npu.tune.heuristics_950 import select_w4a8_tiling_for_m
 
 MX_SCALE_GROUP_NUM = 32
@@ -56,7 +57,7 @@ def _get_tla_kernels() -> tuple[Any, Any, Any, str]:
 
 def _wrap_tla_tensors(
     a_i8: torch.Tensor,
-    b_i8: torch.Tensor,
+    b_zn_i8: torch.Tensor,
     sa_i8: torch.Tensor,
     sb_col_i8: torch.Tensor,
     c_out: torch.Tensor,
@@ -66,8 +67,8 @@ def _wrap_tla_tensors(
     from catlass.tla.runtime import from_dlpack  # noqa: PLC0415
 
     m, k = a_i8.shape
-    n = b_i8.shape[0]
     sk = k // MX_SCALE_GROUP_NUM
+    n = b_zn_i8.shape[1] // 16
 
     base = [
         from_dlpack(
@@ -77,12 +78,12 @@ def _wrap_tla_tensors(
             element_type=tla.Float8E4M3FN,
         ).mark_layout_dynamic(),
         from_dlpack(
-            b_i8,
+            b_zn_i8,
             layout_tag=tla.arch.RowMajor,
-            origin_shape=(n, k // 2),
+            origin_shape=(sk, n * 16),
         ).mark_layout_dynamic(),
         from_dlpack(
-            b_i8,
+            b_zn_i8,
             layout_tag=tla.arch.ColumnMajor,
             origin_shape=(k, n),
             element_type=tla.Float4E2M1,
@@ -171,7 +172,7 @@ def compile_w4a8_mxfp_kernel(
     )
     key = compute_cache_key(
         extra_signature=(
-            f"ascend950:w4a8_mxfp:out={out_dtype_str}:tm={tm}:tn={tn}:tk={tk}:l0tk={l0_tk}:"
+            f"ascend950:w4a8_mxfp_zn:out={out_dtype_str}:tm={tm}:tn={tn}:tk={tk}:l0tk={l0_tk}:"
             f"dual={dual}:cr={credits}:sw={swizzle_m}:sm={scale_k_mult}"
         ),
         toolchain_version=get_toolchain_version(),
@@ -227,11 +228,22 @@ def run_w4a8_mxfp_tla(
     credits: int = 2,
     swizzle_m: int = 0,
     scale_k_mult: int = 0,
+    weight_is_zn: bool = True,
     cache: SafeCatlassCompileCache | None = None,
 ) -> torch.Tensor:
-    """Execute Ascend 950 W4A8 MXFP GEMM via CATLASS Python TLA DSL."""
+    """Execute Ascend 950 W4A8 MXFP GEMM via refactored offline-zN CATLASS Python TLA DSL."""
     m, k = inputs.shape
-    n = weight.shape[0]
+    sk = k // MX_SCALE_GROUP_NUM
+    n_from_scale = weight_scale.numel() // sk
+    if weight_is_zn and weight.shape == (sk, n_from_scale * 16):
+        b_zn_i8 = weight.view(torch.int8) if weight.dtype != torch.int8 else weight
+        if not b_zn_i8.is_contiguous():
+            b_zn_i8 = b_zn_i8.contiguous()
+        n = n_from_scale
+    else:
+        b_zn_i8 = pack_fp4_weight_to_zn(weight)
+        n = b_zn_i8.shape[1] // 16
+
     if tm <= 0 or tn <= 0 or tk <= 0:
         cfg = select_w4a8_tiling_for_m(m, n, k)
         tm = tm or int(cfg["tm"])
@@ -254,11 +266,6 @@ def run_w4a8_mxfp_tla(
     if not a_i8.is_contiguous():
         a_i8 = a_i8.contiguous()
 
-    b_i8 = weight.view(torch.int8) if weight.dtype != torch.int8 else weight
-    if not b_i8.is_contiguous():
-        b_i8 = b_i8.contiguous()
-
-    sk = k // MX_SCALE_GROUP_NUM
     sa_i8 = input_scale.view(torch.int8)
     if sa_i8.shape != (m, sk):
         sa_i8 = sa_i8.reshape(m, sk)
@@ -282,13 +289,13 @@ def run_w4a8_mxfp_tla(
 
     if pad_k > 0:
         a_i8 = torch.nn.functional.pad(a_i8, (0, pad_k), value=0)
-        b_i8 = torch.nn.functional.pad(b_i8, (0, pad_k // 2), value=0)
+        b_zn_i8 = torch.nn.functional.pad(b_zn_i8, (0, 0, 0, sk_eff - sk), value=0)
         sa_i8 = torch.nn.functional.pad(sa_i8, (0, sk_eff - sk), value=127)
         sb_n_k = torch.nn.functional.pad(sb_col_i8.transpose(0, 1).contiguous(), (0, sk_eff - sk), value=127)
         sb_col_i8 = sb_n_k.transpose(0, 1)
 
     if pad_n > 0:
-        b_i8 = torch.nn.functional.pad(b_i8, (0, 0, 0, pad_n), value=0)
+        b_zn_i8 = torch.nn.functional.pad(b_zn_i8, (0, pad_n * 16), value=0)
         sb_n_k = torch.nn.functional.pad(sb_col_i8.transpose(0, 1).contiguous(), (0, 0, 0, pad_n), value=127)
         sb_col_i8 = sb_n_k.transpose(0, 1)
 
@@ -308,7 +315,7 @@ def run_w4a8_mxfp_tla(
 
     artifact, _, _ = compile_w4a8_mxfp_kernel(
         a_i8=a_i8,
-        b_i8=b_i8,
+        b_i8=b_zn_i8,
         sa_i8=sa_i8,
         sb_col_i8=sb_col_i8,
         c_out=c_buf,
@@ -327,7 +334,7 @@ def run_w4a8_mxfp_tla(
     grid_m = (m + tm - 1) // tm
     grid_n = (n_eff + tn - 1) // tn
     launch_blocks = max(1, min(grid_m * grid_n, block_num))
-    wrapped = _wrap_tla_tensors(a_i8, b_i8, sa_i8, sb_col_i8, c_buf, bias_f32)
+    wrapped = _wrap_tla_tensors(a_i8, b_zn_i8, sa_i8, sb_col_i8, c_buf, bias_f32)
     stream = torch.npu.current_stream(inputs.device)
     artifact(*wrapped, block_num=launch_blocks, stream=stream)
 
@@ -376,7 +383,7 @@ def register_npu_custom_ops() -> None:
     ) -> torch.Tensor:
         out_dtype = _DTYPE_BY_ID[output_dtype_id]
         if isinstance(inputs, FakeTensor):
-            return torch.empty((inputs.size(0), weight.size(0)), dtype=out_dtype, device=inputs.device)
+            return torch.empty((inputs.size(0), weight_scale.size(0)), dtype=out_dtype, device=inputs.device)
         return run_w4a8_mxfp_tla(
             inputs=inputs,
             input_scale=input_scale,
@@ -405,7 +412,7 @@ def register_npu_custom_ops() -> None:
         swizzle_m: int,
     ) -> torch.Tensor:
         out_dtype = _DTYPE_BY_ID[output_dtype_id]
-        return torch.empty((inputs.size(0), weight.size(0)), dtype=out_dtype, device=inputs.device)
+        return torch.empty((inputs.size(0), weight_scale.size(0)), dtype=out_dtype, device=inputs.device)
 
     lib.impl("npu_w4a8_mxfp_gemm", _impl, dispatch_key="PrivateUse1")
     lib._register_fake("npu_w4a8_mxfp_gemm", _fake)

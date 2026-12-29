@@ -25,6 +25,7 @@ from humming.tune import get_heuristics_config
 from humming_npu.backend import NpuHummingBackend
 from humming_npu.cache import SafeCatlassCompileCache
 from humming_npu.kernels.w4a8_mxfp_tla import run_w4a8_mxfp_tla, set_default_compile_cache
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn
 
 # Add CATLASS mx_mmad gen_data helper when running in 179 container.
 _CATLASS_MX_DIR = "/workspace/catlass-src/examples/python/tla_dsl/tla/kernel/matmul/mx_mmad"
@@ -188,13 +189,14 @@ def test_concurrency_8_threads_cold_start():
     with tempfile.TemporaryDirectory(prefix="humming_npu_t8_") as tmpdir:
         cache = SafeCatlassCompileCache(tmpdir)
         data = _make_w4a8_test_data(16, 256, 256, with_bias=False, seed=7)
+        weight_zn = pack_fp4_weight_to_zn(data["weight_u8"])
 
         def worker(tid: int) -> torch.Tensor:
             torch.npu.set_device(0)
             out = run_w4a8_mxfp_tla(
                 inputs=data["a_fp8"],
                 input_scale=data["sa_u8"],
-                weight=data["weight_u8"].view(torch.int8),
+                weight=weight_zn,
                 weight_scale=data["weight_scale_u8"].view(torch.int8),
                 output_dtype=torch.bfloat16,
                 tm=128,
@@ -224,10 +226,11 @@ def _mp_worker(args: tuple[int, str, int]) -> float:
     torch.npu.set_device(dev_idx)
     cache = SafeCatlassCompileCache(cache_dir)
     data = _make_w4a8_test_data(16, 256, 256, with_bias=False, seed=11)
+    weight_zn = pack_fp4_weight_to_zn(data["weight_u8"])
     out = run_w4a8_mxfp_tla(
         inputs=data["a_fp8"],
         input_scale=data["sa_u8"],
-        weight=data["weight_u8"].view(torch.int8),
+        weight=weight_zn,
         weight_scale=data["weight_scale_u8"].view(torch.int8),
         output_dtype=torch.bfloat16,
         tm=128,
@@ -282,7 +285,7 @@ def test_fake_tensor_and_npugraph_capture():
     with FakeTensorMode():
         fx = torch.empty((shape_m, shape_k), dtype=torch.float8_e4m3fn, device="npu:0")
         fsa = torch.empty((shape_m, shape_k // 32), dtype=torch.uint8, device="npu:0")
-        fw = torch.empty((shape_n, shape_k // 2), dtype=torch.int8, device="npu:0")
+        fw = torch.empty((shape_k // 32, shape_n * 16), dtype=torch.int8, device="npu:0")
         fws = torch.empty((shape_n, shape_k // 32), dtype=torch.int8, device="npu:0")
         fout = ops.humming_gemm(
             layer_config=config.to_str(),

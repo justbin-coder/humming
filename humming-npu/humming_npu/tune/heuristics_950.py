@@ -1,7 +1,7 @@
 """Ascend 950PR (28 Cube / 56 Vector / 128MB L2) heuristics for W4A8 MXFP GEMM.
 
-Tuned empirically on Ascend950PR_9579 using cannbot-skills (`gemm_pipelined.md`,
-`catlass-python-optimize`) and cannbot-knowledge (`scale_cache`, `SWAT`, `BK > SK`).
+Tuned empirically on Ascend950PR_9579 for the refactored offline-zN +
+`copy_ub_zN_to_l1_zN` + `convertFp4W4A8Aligned` kernel (Rounds 4–5).
 """
 
 from __future__ import annotations
@@ -15,13 +15,13 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         16,
         {
             "tm": 16,
-            "tn": 128,
-            "tk": 128,
-            "l0_tk": 128,
+            "tn": 64,
+            "tk": 256,
+            "l0_tk": 256,
             "dual": 1,
             "credits": 2,
-            "swizzle_m": 8,
-            "scale_k_mult": 16,
+            "swizzle_m": 1,
+            "scale_k_mult": 8,
         },
     ),
     (
@@ -30,12 +30,12 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         {
             "tm": 32,
             "tn": 128,
-            "tk": 128,
+            "tk": 256,
             "l0_tk": 128,
             "dual": 1,
             "credits": 2,
-            "swizzle_m": 8,
-            "scale_k_mult": 16,
+            "swizzle_m": 1,
+            "scale_k_mult": 8,
         },
     ),
     (
@@ -44,26 +44,26 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         {
             "tm": 64,
             "tn": 128,
-            "tk": 128,
+            "tk": 256,
             "l0_tk": 128,
             "dual": 1,
             "credits": 2,
-            "swizzle_m": 8,
-            "scale_k_mult": 16,
+            "swizzle_m": 4,
+            "scale_k_mult": 8,
         },
     ),
     (
         129,
         512,
         {
-            "tm": 128,
+            "tm": 256,
             "tn": 128,
-            "tk": 128,
+            "tk": 256,
             "l0_tk": 128,
             "dual": 1,
             "credits": 2,
             "swizzle_m": 4,
-            "scale_k_mult": 16,
+            "scale_k_mult": 8,
         },
     ),
     (
@@ -71,13 +71,13 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         10**9,
         {
             "tm": 256,
-            "tn": 256,
-            "tk": 128,
-            "l0_tk": 64,
+            "tn": 128,
+            "tk": 256,
+            "l0_tk": 128,
             "dual": 1,
             "credits": 2,
-            "swizzle_m": 4,
-            "scale_k_mult": 16,
+            "swizzle_m": 8,
+            "scale_k_mult": 8,
         },
     ),
 ]
@@ -94,15 +94,16 @@ def select_w4a8_tiling_for_m(shape_m: int, shape_n: int, shape_k: int) -> dict[s
         selected = dict(DEFAULT_W4A8_BUCKETS[-1][2])
 
     # Wave-balance N-aware adjustments on 28 Cube cores:
-    # - Decode small M with narrow N (e.g., N=1536): tn=64 gives 24 tiles vs 12 tiles.
-    # - Prefill large M with narrow N (e.g., N=1536 < 2048): use tn=128, l0_tk=128.
-    if shape_m <= 32 and shape_n <= 1792 and shape_n >= 64:
-        selected["tn"] = 64
-        selected["l0_tk"] = 128
-    elif selected["tn"] == 256 and shape_n < 2048:
+    # - Decode M<=16 with wide N (e.g., N=7168): tn=128 gives 56 blocks = exact 2 waves on 28 cores.
+    # - Decode M in 17..32 with narrow N (e.g., N=1536): tn=64 gives 24 blocks vs 12 blocks.
+    # - Small/unaligned N (< 1536, e.g., N=1000): tn=64 reduces N-padding waste and boosts occupancy.
+    if shape_m <= 16 and shape_n >= 6144:
         selected["tn"] = 128
         selected["l0_tk"] = 128
-    elif shape_n < selected["tn"] and shape_n >= 64:
+    elif 17 <= shape_m <= 32 and shape_n <= 1792 and shape_n >= 64:
+        selected["tn"] = 64
+        selected["l0_tk"] = 256
+    elif shape_n < 1536 and shape_n >= 64 and selected["tn"] > 64:
         selected["tn"] = 64
         selected["l0_tk"] = 128
 

@@ -54,25 +54,29 @@
 /Users/justbin/project/CANN/third-ops-ada/
 ├── GEMINI.md                                      # 本文件：项目总上下文与约束规范
 ├── README.md                                      # 项目总览与快速入口
-├── .agents/skills/                                # 项目级精选昇腾/CANNBot Skills（15 个，按需加载）
-│   ├── catlass-python-workflow/                   # 【官方】CATLASS Python TLA 算子开发总控工作流
-│   ├── catlass-python-design/                     # 【官方】CATLASS Python 算子设计规范
-│   ├── catlass-python-develop/                    # 【官方】CATLASS Python 流水线骨架（gemm_pipelined）与开发门禁
-│   ├── catlass-python-optimize/                   # 【官方】CATLASS Python Profiler 驱动迭代调优与账本
-│   ├── catlass-python-bench/                      # 【官方】CATLASS Python 配对 Benchmark 与口径规范
-│   ├── catlass-python-code-review/                # 【官方】CATLASS Python 39 项交付代码质量审查
-│   ├── catlass-python-knowledge/                  # 【官方】OKF 知识库检索入口（配套 .cannbot/cannbot-knowledge）
-│   ├── torch-custom-ops-guide/                    # torch.library / PrivateUse1 / FakeTensor 入图
-│   ├── torch-npugraph-ex-compile-error-diagnosis/ # torch.compile / 图模式报错定位
-│   ├── npu-arch/                                  # Ascend 950 NpuArch / SocVersion / 硬件参数
-│   ├── ops-precision-standard/                    # 昇腾算子精度验收标准
-│   ├── ops-profiling/                             # 昇腾算子性能剖析
-│   ├── npu-op-benchmark/                          # NPU 算子 Benchmark
-│   ├── vllm-ascend/                               # vLLM-Ascend 集成开发指南
-│   └── catlass-operator-design/                   # CATLASS 模板/Epilogue 设计参考
-├── .cannbot/cannbot-knowledge/                    # 官方 cannbot-knowledge（knowledge/ops/catlass-dsl/，含 scale_cache/SWAT/gemm_optimization_ladder）
+├── .agents/
+│   ├── rules/
+│   │   └── catlass-950-engineering-rules.md       # 【强制】5 条 950 CATLASS 工程铁律（Demo 降级 / Bitcode 核查 / 离线 zN 预排）
+│   └── skills/                                    # 项目级精选昇腾/CANNBot Skills（15 个，按需加载）
+│       ├── catlass-python-workflow/               # 【官方主力】CATLASS Python TLA 算子开发总控工作流
+│       ├── catlass-python-design/                 # 【官方主力】CATLASS Python 算子设计规范
+│       ├── catlass-python-develop/                # 【官方主力】CATLASS Python 流水线骨架（gemm_pipelined）与开发门禁
+│       ├── catlass-python-optimize/               # 【官方主力】CATLASS Python Profiler 驱动迭代调优与账本
+│       ├── catlass-python-bench/                  # 【官方主力】CATLASS Python 配对 Benchmark 与口径规范
+│       ├── catlass-python-code-review/            # 【官方主力】CATLASS Python 39 项交付代码质量审查
+│       ├── catlass-python-knowledge/              # 【官方主力】OKF 知识库检索入口（配套 .cannbot/cannbot-knowledge）
+│       ├── torch-custom-ops-guide/                # torch.library / PrivateUse1 / FakeTensor 入图
+│       ├── torch-npugraph-ex-compile-error-diagnosis/ # torch.compile / 图模式报错定位
+│       ├── npu-arch/                              # Ascend 950 NpuArch / SocVersion / 硬件参数
+│       ├── ops-precision-standard/                # 昇腾算子精度验收标准
+│       ├── ops-profiling/                         # 昇腾算子性能剖析
+│       ├── npu-op-benchmark/                      # NPU 算子 Benchmark
+│       ├── vllm-ascend/                           # vLLM-Ascend 集成开发指南
+│       └── catlass-operator-design/               # C++ CATLASS 模板/Epilogue 参考（非 Python TLA 主力）
+├── .cannbot/cannbot-knowledge/                    # 官方只读知识库（knowledge/ops/catlass-dsl/，由 scripts/setup_ascend_agent_env.sh 一键拉取）
 ├── scripts/
-│   └── check_humming_pr.sh                        # 上游 PR 零污染守门脚本（禁改 CUDA 内核 + lint + 单测）
+│   ├── check_humming_pr.sh                        # 上游 PR 零污染守门脚本（禁改 CUDA 内核 + lint + 单测）
+│   └── setup_ascend_agent_env.sh                  # 一键拉取 cannbot-knowledge 并配置 CANNBOT_KNOWLEDGE_ROOT
 ├── humming/                                       # 上游 vllm-project/humming 克隆仓（PR 开发分支：feat/pluggable-backend）
 ├── humming-npu/                                   # 昇腾 950 后端原型 & Out-of-Tree 回退包（In-Tree 合入后模块可直接迁入 humming/backends/ascend/）
 │   ├── pyproject.toml                             # 声明 [project.entry-points."humming.backends"]
@@ -112,3 +116,7 @@
    - **Phase 2 昇腾后端（In-Tree `humming/backends/ascend/` 或回退 `humming-npu/`）** 将所有 950 特化逻辑（如 `FRACTAL_NZ` 重排、CATLASS DSL 调用、950 Heuristics）完整收敛在独立 `ascend/` 子模块内，不污染核心公共层。
 3. **文档先行原则**：
    - 修改 `HummingBackend` 抽象契约时，同步更新 `docs/specs/02-humming-backend-abstraction-spec.md` 与 `docs/rfcs/pr-rfc-humming-backend-en.md`。
+4. **Ascend 950 CATLASS Python TLA 算子开发铁律（详见 `.agents/rules/catlass-950-engineering-rules.md`）**：
+   - **官方 Demo 降级**：`catlass/examples/python/tla_dsl/` 仅作 API 语法参考，禁止照搬其单缓冲、无离线重排 `RowMajor→zN` 碎包搬运等教学写法；设计蓝本必须源自 CANN `ops-nn`（`arch35`）+ `cannbot-knowledge` + `catlass-python-*` Skills；
+   - **先查 Bitcode 与知识库再判停**：任何管线利用率 ≥70% 时必须核查 `cannbot-knowledge`、`lowered.mlir` 及 `catlass/csrc/mlir/bc/` 源码（如 `copy_ub_to_l1_tla.hpp`、`mx_tensor.cpp`），严禁未查底层指令就宣称硬件天花板；
+   - **静态权重离线分形预排优先**：在 `HummingBackend.transform_tensors()` 一次性把静态权重转为硬件亲和 `zN` / `FRACTAL_NZ` 布局，使设备端走 `UB(zN)→L1(zN)` 连续大块突发直灌，同时确保 `mx_to` 命中 `128×64` 对齐 SIMD 快速路径（`convertFp4W4A8Aligned`）。

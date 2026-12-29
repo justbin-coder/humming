@@ -1,20 +1,16 @@
-"""Top-level CATLASS TLA kernel definitions for Ascend 950 W4A8 MXFP GEMM.
+"""Refactored Ascend 950 W4A8 MXFP CATLASS TLA kernels (offline zN weight path).
 
-Note: CATLASS TLA's AST rewriter requires `@tla.kernel` functions and `import catlass.tla as tla`
-to be defined at module top level (not nested inside closures).
-
-Pipeline (Ascend 950PR, 28 AIC / 56 AIV, 512KB L1 / 64KB L0A / 64KB L0B / 256KB L0C / 248KB UB):
-- Vector side: 2-stage UB double buffer (ub_b4/ub_b8) so GM->UB (MTE2), FP4->FP8 widening
-  (VECTOR `tla.experimental.mx_to`) and UB->L1B (MTE3) overlap across kk on each AIV sub-block.
-- Cube side:
-  - 2-stage L1A + 2-stage L1B (cross-core `credits`) + 2-stage L0A/L0B double buffering.
-  - `scale_cache` (from cannbot-knowledge `matmul_memory_and_layout.md` & C++ `L1_SCALE_FACTOR_K`):
-    coalesces `scale_k_mult` consecutive K-tiles of E8M0 SA & SB into a single wide L1 DMA
-    (64B/row at `scale_k_mult=16`), eliminating strided 4B-wide scale DMA amplification.
-  - Optional `BK > SK` L0 K-subtiling (`l0_tk = 64` for `tk = 128`), enabling `256x256x128`
-    within Ascend 950's 64KB L0A/L0B and 256KB L0C budgets (`gemm_optimization_ladder.md` L3).
-- Block mapping: zero-waste SWAT serpentine group-M rasterization (`swizzle_m`), identical on
-  Vector and Cube so cross-core flag counts stay 1:1 matched while maximizing 128MB L2 reuse.
+Designed from first principles via CANN `ops-nn` arch35 + `cannbot-knowledge` + bitcode audit
+(NOT derived from the single-buffered RowMajor demo):
+1. Offline `zN` FP4 weight layout `(K // 32, N * 16)`:
+   - `aiv_mte2` (GM -> UB): 2 wide contiguous bursts (`kn//32 x tn*16B`) instead of 256 strided 32B rows.
+   - `aiv_vec` (FP4 -> FP8): chunked `(128, 64)` calls to `tla.experimental.mx_to` hitting the
+     `convertFp4W4A8Aligned` bitwise SIMD fast path (`mx_tensor.cpp:150-170`, zero LUT Gather).
+   - `aiv_mte3` (UB(zN) -> L1(zN)): single zero-stride bulk `copy_ub_zN_to_l1_zN`
+     (`copy_ub_to_l1_tla.hpp:120-160`, 8KB bursts instead of 32B strided transpose loop).
+2. Full 2-stage UB + L1A + L1B (`credits`) + L1SA/L1SB (`scale_cache`) + L0A/L0B (`BK >= SK`)
+   double buffering synchronized with per-slot `tla.mutex` + cross-core `tla.cross_flag(mode=4)`.
+3. Zero-waste SWAT serpentine group-M block scheduling shared identically between Vector and Cube.
 """
 
 from __future__ import annotations
@@ -41,7 +37,7 @@ class W4A8Tiling:
 @tla.kernel
 def w4a8_mx_matmul_kernel(
     gm_a: tla.Tensor,
-    gm_b4: tla.Tensor,
+    gm_b4_zn: tla.Tensor,
     gm_b4_shape: tla.Tensor,
     gm_sa: tla.Tensor,
     gm_sb: tla.Tensor,
@@ -73,10 +69,16 @@ def w4a8_mx_matmul_kernel(
     c1 = 1
 
     ks = 2 if dual else 1
-    kb = tk // 2 // ks
     kn = tk // ks
-    ub_b4_stride = tn * kb
-    ub_b8_stride = tn * kn
+    kn_c0 = kn // 32
+    tn_b4_bytes = tn * 16
+    fp4_tile_bytes = tn * kn // 2
+    fp8_tile_bytes = tn * kn
+    # Ensure UB buffers are at least 4096B / 8192B so every tile hits convertFp4W4A8Aligned (128x64).
+    ub_b4_stride = fp4_tile_bytes if fp4_tile_bytes >= 4096 else 4096
+    ub_b8_stride = fp8_tile_bytes if fp8_tile_bytes >= 8192 else 8192
+    n_fast_chunks = ub_b4_stride // 4096
+
     l1a_stride = tm * tk
     l1sa_stride = tm * sk_cache
     l1sb_stride = sk_cache * tn
@@ -86,7 +88,7 @@ def w4a8_mx_matmul_kernel(
 
     ub_b4 = tla.allocate(2 * ub_b4_stride, tla.Int8, tla.AddressSpace.ub, 256)
     ub_b8 = tla.allocate(2 * ub_b8_stride, tla.Int8, tla.AddressSpace.ub, 256)
-    ub_scale_in = tla.allocate(tn * kn // 32, tla.Int8, tla.AddressSpace.ub, 256)
+    ub_scale_in = tla.allocate(256, tla.Int8, tla.AddressSpace.ub, 256)
 
     l1a = tla.allocate(2 * l1a_stride, tla.Float8E4M3FN, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(credits * l1b_stride, tla.Int8, tla.AddressSpace.l1, 512)
@@ -120,10 +122,14 @@ def w4a8_mx_matmul_kernel(
 
     with tla.vector():
         scale_flat = tla.make_tensor(
-            ub_scale_in, tla.make_layout(tla.make_shape(tn * kn // 32), tla.make_stride(1))
+            ub_scale_in, tla.make_layout(tla.make_shape(256), tla.make_stride(1))
         )
         with tla.vec.func(mode="simd"):
             scale_flat.store(tla.full(127, dtype=tla.Int8))
+        mx_si_fast = tla.make_tensor(
+            ub_scale_in, tla.make_layout(tla.make_shape(128, 2), tla.make_stride(2, 1))
+        )
+
         if tla.arch.sub_block_idx() == 0:
             vblocks = tla.range(tla.arch.block_idx(), total_blocks, tla.arch.block_num())
             for block_linear in vblocks:
@@ -140,25 +146,16 @@ def w4a8_mx_matmul_kernel(
                     b4_ptr = ub_b4 + st * ub_b4_stride
                     b8_ptr = ub_b8 + st * ub_b8_stride
                     gm_b_t = tla.tile_view(
-                        gm_b4,
-                        tla.make_shape(tn, kb),
-                        tla.make_coord(block_col, kk * ks + 0),
+                        gm_b4_zn,
+                        tla.make_shape(kn_c0, tn_b4_bytes),
+                        tla.make_coord(kk * ks + 0, block_col),
                     )
                     t_ub_b4 = tla.make_tensor(
                         b4_ptr,
                         tla.make_layout(
-                            tla.make_shape(tn, kb),
-                            tla.make_stride(kb, 1),
-                            origin_shape=tla.make_shape(tn, kb),
-                            layoutTag=tla.arch.RowMajor,
-                        ),
-                    )
-                    t_ub_b8 = tla.make_tensor(
-                        b8_ptr,
-                        tla.make_layout(
-                            tla.make_shape(tn, kn),
-                            tla.make_stride(kn, 1),
-                            origin_shape=tla.make_shape(tn, kn),
+                            tla.make_shape(kn_c0, tn_b4_bytes),
+                            tla.make_stride(tn_b4_bytes, 1),
+                            origin_shape=tla.make_shape(kn_c0, tn_b4_bytes),
                             layoutTag=tla.arch.RowMajor,
                         ),
                     )
@@ -171,44 +168,49 @@ def w4a8_mx_matmul_kernel(
                         m_ub4_0.unlock(pipe=tla.pipes.MTE2)
                     else:
                         m_ub4_1.unlock(pipe=tla.pipes.MTE2)
-                    mx_in = tla.make_tensor(
-                        tla.recast_ptr(b4_ptr, dtype=tla.Float4E2M1),
-                        tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                    )
-                    mx_out = tla.make_tensor(
-                        tla.recast_ptr(b8_ptr, dtype=tla.Float8E4M3FN),
-                        tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                    )
-                    mx_si = tla.make_tensor(
-                        ub_scale_in,
-                        tla.make_layout(tla.make_shape(tn, kn // 32), tla.make_stride(kn // 32, 1)),
-                    )
+
                     if st == 0:
                         m_ub4_0.lock(pipe=tla.pipes.VECTOR)
                         m_ub8_0.lock(pipe=tla.pipes.VECTOR)
                     else:
                         m_ub4_1.lock(pipe=tla.pipes.VECTOR)
                         m_ub8_1.lock(pipe=tla.pipes.VECTOR)
-                    tla.experimental.mx_to((mx_in, mx_si), (mx_out, mx_si))
+                    for ch in tla.range_constexpr(n_fast_chunks):
+                        mx_in = tla.make_tensor(
+                            tla.recast_ptr(b4_ptr + ch * 4096, dtype=tla.Float4E2M1),
+                            tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                        )
+                        mx_out = tla.make_tensor(
+                            tla.recast_ptr(b8_ptr + ch * 8192, dtype=tla.Float8E4M3FN),
+                            tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                        )
+                        tla.experimental.mx_to((mx_in, mx_si_fast), (mx_out, mx_si_fast))
                     if st == 0:
                         m_ub4_0.unlock(pipe=tla.pipes.VECTOR)
                         m_ub8_0.unlock(pipe=tla.pipes.VECTOR)
                     else:
                         m_ub4_1.unlock(pipe=tla.pipes.VECTOR)
                         m_ub8_1.unlock(pipe=tla.pipes.VECTOR)
+
+                    t_ub_b8_zn = tla.make_tensor(
+                        b8_ptr, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                    )
                     l1b_half = l1b + (kk % credits) * l1b_stride
-                    t_l1b = tla.make_tensor_like(l1b_half, t_ub_b8, tla.arch.zN)
+                    t_l1b_zn = tla.make_tensor(
+                        l1b_half, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                    )
                     if st == 0:
                         m_ub8_0.lock(pipe=tla.pipes.MTE3)
                     else:
                         m_ub8_1.lock(pipe=tla.pipes.MTE3)
                     tla.cross_core_wait_flag(l1b_free, tla.pipes.MTE3, aiv_id=0)
-                    tla.copy(t_l1b, t_ub_b8)
+                    tla.copy(t_l1b_zn, t_ub_b8_zn)
                     tla.cross_core_set_flag(l1b_full, tla.pipes.MTE3, aiv_id=0)
                     if st == 0:
                         m_ub8_0.unlock(pipe=tla.pipes.MTE3)
                     else:
                         m_ub8_1.unlock(pipe=tla.pipes.MTE3)
+
         if dual:
             if tla.arch.sub_block_idx() == 1:
                 vblocks_b = tla.range(tla.arch.block_idx(), total_blocks, tla.arch.block_num())
@@ -226,25 +228,16 @@ def w4a8_mx_matmul_kernel(
                         b4_ptr_b = ub_b4 + st_b * ub_b4_stride
                         b8_ptr_b = ub_b8 + st_b * ub_b8_stride
                         gm_b_t_b = tla.tile_view(
-                            gm_b4,
-                            tla.make_shape(tn, kb),
-                            tla.make_coord(block_col_b, kk_b * ks + 1),
+                            gm_b4_zn,
+                            tla.make_shape(kn_c0, tn_b4_bytes),
+                            tla.make_coord(kk_b * ks + 1, block_col_b),
                         )
                         t_ub_b4_b = tla.make_tensor(
                             b4_ptr_b,
                             tla.make_layout(
-                                tla.make_shape(tn, kb),
-                                tla.make_stride(kb, 1),
-                                origin_shape=tla.make_shape(tn, kb),
-                                layoutTag=tla.arch.RowMajor,
-                            ),
-                        )
-                        t_ub_b8_b = tla.make_tensor(
-                            b8_ptr_b,
-                            tla.make_layout(
-                                tla.make_shape(tn, kn),
-                                tla.make_stride(kn, 1),
-                                origin_shape=tla.make_shape(tn, kn),
+                                tla.make_shape(kn_c0, tn_b4_bytes),
+                                tla.make_stride(tn_b4_bytes, 1),
+                                origin_shape=tla.make_shape(kn_c0, tn_b4_bytes),
                                 layoutTag=tla.arch.RowMajor,
                             ),
                         )
@@ -257,41 +250,43 @@ def w4a8_mx_matmul_kernel(
                             m_ub4_0b.unlock(pipe=tla.pipes.MTE2)
                         else:
                             m_ub4_1b.unlock(pipe=tla.pipes.MTE2)
-                        mx_in_b = tla.make_tensor(
-                            tla.recast_ptr(b4_ptr_b, dtype=tla.Float4E2M1),
-                            tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                        )
-                        mx_out_b = tla.make_tensor(
-                            tla.recast_ptr(b8_ptr_b, dtype=tla.Float8E4M3FN),
-                            tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                        )
-                        mx_si_b = tla.make_tensor(
-                            ub_scale_in,
-                            tla.make_layout(
-                                tla.make_shape(tn, kn // 32), tla.make_stride(kn // 32, 1)
-                            ),
-                        )
+
                         if st_b == 0:
                             m_ub4_0b.lock(pipe=tla.pipes.VECTOR)
                             m_ub8_0b.lock(pipe=tla.pipes.VECTOR)
                         else:
                             m_ub4_1b.lock(pipe=tla.pipes.VECTOR)
                             m_ub8_1b.lock(pipe=tla.pipes.VECTOR)
-                        tla.experimental.mx_to((mx_in_b, mx_si_b), (mx_out_b, mx_si_b))
+                        for ch_b in tla.range_constexpr(n_fast_chunks):
+                            mx_in_b = tla.make_tensor(
+                                tla.recast_ptr(b4_ptr_b + ch_b * 4096, dtype=tla.Float4E2M1),
+                                tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                            )
+                            mx_out_b = tla.make_tensor(
+                                tla.recast_ptr(b8_ptr_b + ch_b * 8192, dtype=tla.Float8E4M3FN),
+                                tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                            )
+                            tla.experimental.mx_to((mx_in_b, mx_si_fast), (mx_out_b, mx_si_fast))
                         if st_b == 0:
                             m_ub4_0b.unlock(pipe=tla.pipes.VECTOR)
                             m_ub8_0b.unlock(pipe=tla.pipes.VECTOR)
                         else:
                             m_ub4_1b.unlock(pipe=tla.pipes.VECTOR)
                             m_ub8_1b.unlock(pipe=tla.pipes.VECTOR)
+
+                        t_ub_b8_zn_b = tla.make_tensor(
+                            b8_ptr_b, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                        )
                         l1b_half_b = l1b + (kk_b % credits) * l1b_stride + tn * kn
-                        t_l1b_b = tla.make_tensor_like(l1b_half_b, t_ub_b8_b, tla.arch.zN)
+                        t_l1b_zn_b = tla.make_tensor(
+                            l1b_half_b, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                        )
                         if st_b == 0:
                             m_ub8_0b.lock(pipe=tla.pipes.MTE3)
                         else:
                             m_ub8_1b.lock(pipe=tla.pipes.MTE3)
                         tla.cross_core_wait_flag(l1b_free, tla.pipes.MTE3, aiv_id=1)
-                        tla.copy(t_l1b_b, t_ub_b8_b)
+                        tla.copy(t_l1b_zn_b, t_ub_b8_zn_b)
                         tla.cross_core_set_flag(l1b_full, tla.pipes.MTE3, aiv_id=1)
                         if st_b == 0:
                             m_ub8_0b.unlock(pipe=tla.pipes.MTE3)
@@ -491,7 +486,7 @@ def w4a8_mx_matmul_kernel(
 @tla.kernel
 def w4a8_mx_matmul_bias_kernel(
     gm_a: tla.Tensor,
-    gm_b4: tla.Tensor,
+    gm_b4_zn: tla.Tensor,
     gm_b4_shape: tla.Tensor,
     gm_sa: tla.Tensor,
     gm_sb: tla.Tensor,
@@ -524,10 +519,15 @@ def w4a8_mx_matmul_bias_kernel(
     c1 = 1
 
     ks = 2 if dual else 1
-    kb = tk // 2 // ks
     kn = tk // ks
-    ub_b4_stride = tn * kb
-    ub_b8_stride = tn * kn
+    kn_c0 = kn // 32
+    tn_b4_bytes = tn * 16
+    fp4_tile_bytes = tn * kn // 2
+    fp8_tile_bytes = tn * kn
+    ub_b4_stride = fp4_tile_bytes if fp4_tile_bytes >= 4096 else 4096
+    ub_b8_stride = fp8_tile_bytes if fp8_tile_bytes >= 8192 else 8192
+    n_fast_chunks = ub_b4_stride // 4096
+
     l1a_stride = tm * tk
     l1sa_stride = tm * sk_cache
     l1sb_stride = sk_cache * tn
@@ -537,7 +537,7 @@ def w4a8_mx_matmul_bias_kernel(
 
     ub_b4 = tla.allocate(2 * ub_b4_stride, tla.Int8, tla.AddressSpace.ub, 256)
     ub_b8 = tla.allocate(2 * ub_b8_stride, tla.Int8, tla.AddressSpace.ub, 256)
-    ub_scale_in = tla.allocate(tn * kn // 32, tla.Int8, tla.AddressSpace.ub, 256)
+    ub_scale_in = tla.allocate(256, tla.Int8, tla.AddressSpace.ub, 256)
 
     l1a = tla.allocate(2 * l1a_stride, tla.Float8E4M3FN, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(credits * l1b_stride, tla.Int8, tla.AddressSpace.l1, 512)
@@ -573,10 +573,14 @@ def w4a8_mx_matmul_bias_kernel(
 
     with tla.vector():
         scale_flat = tla.make_tensor(
-            ub_scale_in, tla.make_layout(tla.make_shape(tn * kn // 32), tla.make_stride(1))
+            ub_scale_in, tla.make_layout(tla.make_shape(256), tla.make_stride(1))
         )
         with tla.vec.func(mode="simd"):
             scale_flat.store(tla.full(127, dtype=tla.Int8))
+        mx_si_fast = tla.make_tensor(
+            ub_scale_in, tla.make_layout(tla.make_shape(128, 2), tla.make_stride(2, 1))
+        )
+
         if tla.arch.sub_block_idx() == 0:
             vblocks = tla.range(tla.arch.block_idx(), total_blocks, tla.arch.block_num())
             for block_linear in vblocks:
@@ -593,25 +597,16 @@ def w4a8_mx_matmul_bias_kernel(
                     b4_ptr = ub_b4 + st * ub_b4_stride
                     b8_ptr = ub_b8 + st * ub_b8_stride
                     gm_b_t = tla.tile_view(
-                        gm_b4,
-                        tla.make_shape(tn, kb),
-                        tla.make_coord(block_col, kk * ks + 0),
+                        gm_b4_zn,
+                        tla.make_shape(kn_c0, tn_b4_bytes),
+                        tla.make_coord(kk * ks + 0, block_col),
                     )
                     t_ub_b4 = tla.make_tensor(
                         b4_ptr,
                         tla.make_layout(
-                            tla.make_shape(tn, kb),
-                            tla.make_stride(kb, 1),
-                            origin_shape=tla.make_shape(tn, kb),
-                            layoutTag=tla.arch.RowMajor,
-                        ),
-                    )
-                    t_ub_b8 = tla.make_tensor(
-                        b8_ptr,
-                        tla.make_layout(
-                            tla.make_shape(tn, kn),
-                            tla.make_stride(kn, 1),
-                            origin_shape=tla.make_shape(tn, kn),
+                            tla.make_shape(kn_c0, tn_b4_bytes),
+                            tla.make_stride(tn_b4_bytes, 1),
+                            origin_shape=tla.make_shape(kn_c0, tn_b4_bytes),
                             layoutTag=tla.arch.RowMajor,
                         ),
                     )
@@ -624,44 +619,49 @@ def w4a8_mx_matmul_bias_kernel(
                         m_ub4_0.unlock(pipe=tla.pipes.MTE2)
                     else:
                         m_ub4_1.unlock(pipe=tla.pipes.MTE2)
-                    mx_in = tla.make_tensor(
-                        tla.recast_ptr(b4_ptr, dtype=tla.Float4E2M1),
-                        tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                    )
-                    mx_out = tla.make_tensor(
-                        tla.recast_ptr(b8_ptr, dtype=tla.Float8E4M3FN),
-                        tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                    )
-                    mx_si = tla.make_tensor(
-                        ub_scale_in,
-                        tla.make_layout(tla.make_shape(tn, kn // 32), tla.make_stride(kn // 32, 1)),
-                    )
+
                     if st == 0:
                         m_ub4_0.lock(pipe=tla.pipes.VECTOR)
                         m_ub8_0.lock(pipe=tla.pipes.VECTOR)
                     else:
                         m_ub4_1.lock(pipe=tla.pipes.VECTOR)
                         m_ub8_1.lock(pipe=tla.pipes.VECTOR)
-                    tla.experimental.mx_to((mx_in, mx_si), (mx_out, mx_si))
+                    for ch in tla.range_constexpr(n_fast_chunks):
+                        mx_in = tla.make_tensor(
+                            tla.recast_ptr(b4_ptr + ch * 4096, dtype=tla.Float4E2M1),
+                            tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                        )
+                        mx_out = tla.make_tensor(
+                            tla.recast_ptr(b8_ptr + ch * 8192, dtype=tla.Float8E4M3FN),
+                            tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                        )
+                        tla.experimental.mx_to((mx_in, mx_si_fast), (mx_out, mx_si_fast))
                     if st == 0:
                         m_ub4_0.unlock(pipe=tla.pipes.VECTOR)
                         m_ub8_0.unlock(pipe=tla.pipes.VECTOR)
                     else:
                         m_ub4_1.unlock(pipe=tla.pipes.VECTOR)
                         m_ub8_1.unlock(pipe=tla.pipes.VECTOR)
+
+                    t_ub_b8_zn = tla.make_tensor(
+                        b8_ptr, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                    )
                     l1b_half = l1b + (kk % credits) * l1b_stride
-                    t_l1b = tla.make_tensor_like(l1b_half, t_ub_b8, tla.arch.zN)
+                    t_l1b_zn = tla.make_tensor(
+                        l1b_half, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                    )
                     if st == 0:
                         m_ub8_0.lock(pipe=tla.pipes.MTE3)
                     else:
                         m_ub8_1.lock(pipe=tla.pipes.MTE3)
                     tla.cross_core_wait_flag(l1b_free, tla.pipes.MTE3, aiv_id=0)
-                    tla.copy(t_l1b, t_ub_b8)
+                    tla.copy(t_l1b_zn, t_ub_b8_zn)
                     tla.cross_core_set_flag(l1b_full, tla.pipes.MTE3, aiv_id=0)
                     if st == 0:
                         m_ub8_0.unlock(pipe=tla.pipes.MTE3)
                     else:
                         m_ub8_1.unlock(pipe=tla.pipes.MTE3)
+
         if dual:
             if tla.arch.sub_block_idx() == 1:
                 vblocks_b = tla.range(tla.arch.block_idx(), total_blocks, tla.arch.block_num())
@@ -679,25 +679,16 @@ def w4a8_mx_matmul_bias_kernel(
                         b4_ptr_b = ub_b4 + st_b * ub_b4_stride
                         b8_ptr_b = ub_b8 + st_b * ub_b8_stride
                         gm_b_t_b = tla.tile_view(
-                            gm_b4,
-                            tla.make_shape(tn, kb),
-                            tla.make_coord(block_col_b, kk_b * ks + 1),
+                            gm_b4_zn,
+                            tla.make_shape(kn_c0, tn_b4_bytes),
+                            tla.make_coord(kk_b * ks + 1, block_col_b),
                         )
                         t_ub_b4_b = tla.make_tensor(
                             b4_ptr_b,
                             tla.make_layout(
-                                tla.make_shape(tn, kb),
-                                tla.make_stride(kb, 1),
-                                origin_shape=tla.make_shape(tn, kb),
-                                layoutTag=tla.arch.RowMajor,
-                            ),
-                        )
-                        t_ub_b8_b = tla.make_tensor(
-                            b8_ptr_b,
-                            tla.make_layout(
-                                tla.make_shape(tn, kn),
-                                tla.make_stride(kn, 1),
-                                origin_shape=tla.make_shape(tn, kn),
+                                tla.make_shape(kn_c0, tn_b4_bytes),
+                                tla.make_stride(tn_b4_bytes, 1),
+                                origin_shape=tla.make_shape(kn_c0, tn_b4_bytes),
                                 layoutTag=tla.arch.RowMajor,
                             ),
                         )
@@ -710,41 +701,43 @@ def w4a8_mx_matmul_bias_kernel(
                             m_ub4_0b.unlock(pipe=tla.pipes.MTE2)
                         else:
                             m_ub4_1b.unlock(pipe=tla.pipes.MTE2)
-                        mx_in_b = tla.make_tensor(
-                            tla.recast_ptr(b4_ptr_b, dtype=tla.Float4E2M1),
-                            tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                        )
-                        mx_out_b = tla.make_tensor(
-                            tla.recast_ptr(b8_ptr_b, dtype=tla.Float8E4M3FN),
-                            tla.make_layout(tla.make_shape(tn, kn), tla.make_stride(kn, 1)),
-                        )
-                        mx_si_b = tla.make_tensor(
-                            ub_scale_in,
-                            tla.make_layout(
-                                tla.make_shape(tn, kn // 32), tla.make_stride(kn // 32, 1)
-                            ),
-                        )
+
                         if st_b == 0:
                             m_ub4_0b.lock(pipe=tla.pipes.VECTOR)
                             m_ub8_0b.lock(pipe=tla.pipes.VECTOR)
                         else:
                             m_ub4_1b.lock(pipe=tla.pipes.VECTOR)
                             m_ub8_1b.lock(pipe=tla.pipes.VECTOR)
-                        tla.experimental.mx_to((mx_in_b, mx_si_b), (mx_out_b, mx_si_b))
+                        for ch_b in tla.range_constexpr(n_fast_chunks):
+                            mx_in_b = tla.make_tensor(
+                                tla.recast_ptr(b4_ptr_b + ch_b * 4096, dtype=tla.Float4E2M1),
+                                tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                            )
+                            mx_out_b = tla.make_tensor(
+                                tla.recast_ptr(b8_ptr_b + ch_b * 8192, dtype=tla.Float8E4M3FN),
+                                tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                            )
+                            tla.experimental.mx_to((mx_in_b, mx_si_fast), (mx_out_b, mx_si_fast))
                         if st_b == 0:
                             m_ub4_0b.unlock(pipe=tla.pipes.VECTOR)
                             m_ub8_0b.unlock(pipe=tla.pipes.VECTOR)
                         else:
                             m_ub4_1b.unlock(pipe=tla.pipes.VECTOR)
                             m_ub8_1b.unlock(pipe=tla.pipes.VECTOR)
+
+                        t_ub_b8_zn_b = tla.make_tensor(
+                            b8_ptr_b, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                        )
                         l1b_half_b = l1b + (kk_b % credits) * l1b_stride + tn * kn
-                        t_l1b_b = tla.make_tensor_like(l1b_half_b, t_ub_b8_b, tla.arch.zN)
+                        t_l1b_zn_b = tla.make_tensor(
+                            l1b_half_b, tla.make_layout_with_tag((tn, kn), tla.Int8, tla.arch.zN)
+                        )
                         if st_b == 0:
                             m_ub8_0b.lock(pipe=tla.pipes.MTE3)
                         else:
                             m_ub8_1b.lock(pipe=tla.pipes.MTE3)
                         tla.cross_core_wait_flag(l1b_free, tla.pipes.MTE3, aiv_id=1)
-                        tla.copy(t_l1b_b, t_ub_b8_b)
+                        tla.copy(t_l1b_zn_b, t_ub_b8_zn_b)
                         tla.cross_core_set_flag(l1b_full, tla.pipes.MTE3, aiv_id=1)
                         if st_b == 0:
                             m_ub8_0b.unlock(pipe=tla.pipes.MTE3)
