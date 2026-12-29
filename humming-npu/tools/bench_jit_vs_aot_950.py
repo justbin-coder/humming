@@ -301,19 +301,25 @@ def eval_case(
             "npugraph_replay_us": aot_graph_us,
             "host_overhead_us": round(aot_eager["e2e_median_us"] - aot_graph_us, 2),
         }
+        entry["speedup_vs_aot"] = {
+            "npugraph": round(aot_graph_us / max(jit_graph_us, 1e-6), 3),
+            "e2e": round(aot_eager["e2e_median_us"] / max(jit_eager["e2e_median_us"], 1e-6), 3),
+        }
         entry["ratio_jit_over_aot"] = {
             "npugraph": round(jit_graph_us / max(aot_graph_us, 1e-6), 3),
             "e2e": round(jit_eager["e2e_median_us"] / max(aot_eager["e2e_median_us"], 1e-6), 3),
         }
     except Exception as exc:  # noqa: BLE001
         entry["aot"] = {"error": str(exc).splitlines()[0]}
+        entry["speedup_vs_aot"] = None
         entry["ratio_jit_over_aot"] = None
 
+    sp_g = entry["speedup_vs_aot"]["npugraph"] if entry.get("speedup_vs_aot") else "N/A"
     print(
         f"[{case_id}] M={m:4d} N={n:4d} K={k:4d} | "
         f"JIT graph={jit_graph_us:6.1f}us e2e={jit_eager['e2e_median_us']:6.1f}us | "
         f"AOT graph={entry['aot'].get('npugraph_replay_us', 'ERR')} e2e={entry['aot'].get('e2e_median_us', 'ERR')} | "
-        f"rel_aot={entry['accuracy'].get('rel_l2_vs_aot', 'N/A')} rel_ref={rel_l2_vs_ref:.5f}",
+        f"speedup(AOT/JIT)={sp_g}x rel_aot={entry['accuracy'].get('rel_l2_vs_aot', 'N/A')}",
         flush=True,
     )
     return entry

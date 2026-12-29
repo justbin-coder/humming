@@ -50,6 +50,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.291,
         "e2e": 4.494
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.437,
+        "e2e": 0.223
       }
     },
     {
@@ -93,6 +97,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.293,
         "e2e": 4.425
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.436,
+        "e2e": 0.226
       }
     },
     {
@@ -136,6 +144,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.277,
         "e2e": 4.323
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.439,
+        "e2e": 0.231
       }
     },
     {
@@ -179,6 +191,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.252,
         "e2e": 3.559
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.444,
+        "e2e": 0.281
       }
     },
     {
@@ -222,6 +238,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.529,
         "e2e": 4.245
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.395,
+        "e2e": 0.236
       }
     },
     {
@@ -265,6 +285,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.412,
         "e2e": 4.22
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.708,
+        "e2e": 0.237
       }
     },
     {
@@ -308,6 +332,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.07,
         "e2e": 2.986
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.935,
+        "e2e": 0.335
       }
     },
     {
@@ -351,6 +379,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 0.996,
         "e2e": 2.032
+      },
+      "speedup_vs_aot": {
+        "npugraph": 1.004,
+        "e2e": 0.492
       }
     },
     {
@@ -394,6 +426,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.304,
         "e2e": 5.039
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.434,
+        "e2e": 0.198
       }
     },
     {
@@ -437,6 +473,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.287,
         "e2e": 5.04
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.437,
+        "e2e": 0.198
       }
     },
     {
@@ -480,6 +520,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.263,
         "e2e": 4.327
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.442,
+        "e2e": 0.231
       }
     },
     {
@@ -523,6 +567,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.221,
         "e2e": 4.733
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.45,
+        "e2e": 0.211
       }
     },
     {
@@ -566,6 +614,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.984,
         "e2e": 4.897
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.504,
+        "e2e": 0.204
       }
     },
     {
@@ -609,6 +661,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.025,
         "e2e": 4.424
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.975,
+        "e2e": 0.226
       }
     },
     {
@@ -652,6 +708,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.073,
         "e2e": 2.765
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.932,
+        "e2e": 0.362
       }
     },
     {
@@ -695,6 +755,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.204,
         "e2e": 1.696
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.83,
+        "e2e": 0.59
       }
     },
     {
@@ -738,6 +802,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.749,
         "e2e": 6.025
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.572,
+        "e2e": 0.166
       }
     },
     {
@@ -781,6 +849,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.749,
         "e2e": 6.061
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.572,
+        "e2e": 0.165
       }
     },
     {
@@ -824,6 +896,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.732,
         "e2e": 6.123
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.577,
+        "e2e": 0.163
       }
     },
     {
@@ -867,6 +943,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.691,
         "e2e": 6.164
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.591,
+        "e2e": 0.162
       }
     },
     {
@@ -910,6 +990,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.526,
         "e2e": 5.041
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.655,
+        "e2e": 0.198
       }
     },
     {
@@ -953,6 +1037,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.616,
         "e2e": 4.902
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.619,
+        "e2e": 0.204
       }
     },
     {
@@ -996,6 +1084,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.16,
         "e2e": 3.581
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.862,
+        "e2e": 0.279
       }
     },
     {
@@ -1039,6 +1131,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.065,
         "e2e": 2.38
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.939,
+        "e2e": 0.42
       }
     }
   ],
@@ -1085,6 +1181,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.274,
         "e2e": 5.143
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.44,
+        "e2e": 0.194
       }
     },
     {
@@ -1128,6 +1228,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 2.674,
         "e2e": 4.899
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.374,
+        "e2e": 0.204
       }
     },
     {
@@ -1171,6 +1275,10 @@
       "ratio_jit_over_aot": {
         "npugraph": 1.719,
         "e2e": 4.567
+      },
+      "speedup_vs_aot": {
+        "npugraph": 0.582,
+        "e2e": 0.219
       }
     }
   ],
