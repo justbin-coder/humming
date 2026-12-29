@@ -180,13 +180,6 @@ class NpuHummingBackend(HummingBackend):
         tuning_config = kwargs.get("tuning_config")
         out_dtype_id = _parse_output_dtype_id(layer_config)
         tm, tn, tk, block_num, swizzle_m = _parse_tuning_override(tuning_config)
-        if tm == 0 or tn == 0 or tk == 0:
-            shape_n = int(weight_scale.size(0))
-            cfg = select_w4a8_tiling_for_m(int(inputs.size(0)), shape_n, int(inputs.size(1)))
-            tm = tm or int(cfg["tm"])
-            tn = tn or int(cfg["tn"])
-            tk = tk or int(cfg["tk"])
-            swizzle_m = swizzle_m or int(cfg.get("swizzle_m", 8))
 
         result = torch.ops.humming.npu_w4a8_mxfp_gemm(
             inputs,

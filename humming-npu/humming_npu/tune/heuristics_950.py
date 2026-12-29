@@ -1,7 +1,11 @@
 """Ascend 950PR (28 Cube / 56 Vector / 128MB L2) heuristics for W4A8 MXFP GEMM.
 
-Tuned empirically on Ascend950PR_9579 for the refactored offline-zN +
-`copy_ub_zN_to_l1_zN` + `convertFp4W4A8Aligned` kernel (Rounds 4–5).
+Empirically tuned on Ascend950PR_9579 for the Rounds 6–12 kernel architecture:
+- ShiftW4ToW8_Wide512 + offline E8M0 + 6 + 4-stage UB + monotonic 4-credit L1B.
+- Single-wave Decode/Mid-M `tn` sizing (`tn=160` zero-pad on N=4096, `tn=256` on N=7168,
+  `tn=64, tk=512` on N=1536) with `cross_preload=0` to avoid single-wave scalar overhead.
+- W4A8 asymmetric-bandwidth `128x256` L0C Ping-Pong (`l0c_stages=2`) + N-group swizzle
+  (`swizzle_dir=1`) + cross-tile preload + compact M-TailSplit on Prefill (`M >= 256`).
 """
 
 from __future__ import annotations
@@ -15,13 +19,19 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         16,
         {
             "tm": 16,
-            "tn": 64,
+            "tn": 160,
             "tk": 256,
-            "l0_tk": 256,
+            "l0_tk": 128,
             "dual": 1,
-            "credits": 2,
+            "credits": 4,
+            "ub_stages": 4,
             "swizzle_m": 1,
-            "scale_k_mult": 8,
+            "swizzle_dir": 0,
+            "scale_k_mult": 16,
+            "tail_split_m": 1,
+            "l0c_stages": 1,
+            "cross_preload": 0,
+            "fixed_b_layout": 1,
         },
     ),
     (
@@ -29,13 +39,19 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         32,
         {
             "tm": 32,
-            "tn": 128,
+            "tn": 160,
             "tk": 256,
             "l0_tk": 128,
             "dual": 1,
-            "credits": 2,
+            "credits": 4,
+            "ub_stages": 4,
             "swizzle_m": 1,
-            "scale_k_mult": 8,
+            "swizzle_dir": 0,
+            "scale_k_mult": 16,
+            "tail_split_m": 1,
+            "l0c_stages": 1,
+            "cross_preload": 0,
+            "fixed_b_layout": 1,
         },
     ),
     (
@@ -43,71 +59,301 @@ DEFAULT_W4A8_BUCKETS: list[tuple[int, int, dict[str, Any]]] = [
         128,
         {
             "tm": 64,
-            "tn": 128,
+            "tn": 160,
             "tk": 256,
             "l0_tk": 128,
             "dual": 1,
-            "credits": 2,
-            "swizzle_m": 4,
-            "scale_k_mult": 8,
+            "credits": 4,
+            "ub_stages": 4,
+            "swizzle_m": 1,
+            "swizzle_dir": 0,
+            "scale_k_mult": 16,
+            "tail_split_m": 1,
+            "l0c_stages": 1,
+            "cross_preload": 0,
+            "fixed_b_layout": 1,
         },
     ),
     (
         129,
         512,
         {
-            "tm": 256,
-            "tn": 128,
+            "tm": 128,
+            "tn": 256,
             "tk": 256,
             "l0_tk": 128,
             "dual": 1,
-            "credits": 2,
-            "swizzle_m": 4,
-            "scale_k_mult": 8,
+            "credits": 4,
+            "ub_stages": 4,
+            "swizzle_m": 2,
+            "swizzle_dir": 0,
+            "scale_k_mult": 16,
+            "tail_split_m": 1,
+            "l0c_stages": 2,
+            "cross_preload": 1,
+            "fixed_b_layout": 1,
         },
     ),
     (
         513,
         10**9,
         {
-            "tm": 256,
-            "tn": 128,
+            "tm": 128,
+            "tn": 256,
             "tk": 256,
             "l0_tk": 128,
             "dual": 1,
-            "credits": 2,
-            "swizzle_m": 8,
-            "scale_k_mult": 8,
+            "credits": 4,
+            "ub_stages": 4,
+            "swizzle_m": 4,
+            "swizzle_dir": 1,
+            "scale_k_mult": 16,
+            "tail_split_m": 2,
+            "l0c_stages": 2,
+            "cross_preload": 1,
+            "fixed_b_layout": 1,
         },
     ),
 ]
 
 
+def _pick_scale_k_mult(tm: int, tn: int, tk: int, shape_k: int, credits: int) -> int:
+    """Coalesce K-scales into as few MTE2 bursts as possible while staying safely under 480KB L1."""
+    k_tiles = max(1, (shape_k + tk - 1) // tk)
+    sk = tk // 32
+    base_l1 = 2 * tm * tk + credits * tk * tn
+    budget = max(8192, 476 * 1024 - base_l1)
+    scale_per_tile = 2 * (tm + tn) * sk
+    max_mult = max(1, budget // max(scale_per_tile, 1))
+    if k_tiles <= max_mult:
+        return k_tiles
+    # Pick largest divisor/chunk <= max_mult to minimize tail waste.
+    best = min(max_mult, 32)
+    for d in (32, 28, 24, 16, 14, 12, 8, 7, 4, 2, 1):
+        if d <= max_mult and (k_tiles % d == 0 or d <= max_mult // 2):
+            best = d
+            break
+    return max(1, min(best, k_tiles))
+
+
 def select_w4a8_tiling_for_m(shape_m: int, shape_n: int, shape_k: int) -> dict[str, Any]:
     """Select an Ascend 950PR tiling configuration for the given runtime (M, N, K)."""
-    selected: dict[str, Any] | None = None
-    for m_min, m_max, cfg in DEFAULT_W4A8_BUCKETS:
-        if m_min <= shape_m <= m_max:
-            selected = dict(cfg)
-            break
-    if selected is None:
-        selected = dict(DEFAULT_W4A8_BUCKETS[-1][2])
+    cfg: dict[str, Any] = {
+        "tm": 128,
+        "tn": 256,
+        "tk": 256,
+        "l0_tk": 128,
+        "dual": 1,
+        "credits": 4,
+        "ub_stages": 4,
+        "swizzle_m": 4,
+        "swizzle_dir": 0,
+        "scale_k_mult": 16,
+        "tail_split_m": 1,
+        "l0c_stages": 1,
+        "cross_preload": 0,
+        "fixed_b_layout": 1,
+    }
 
-    # Wave-balance N-aware adjustments on 28 Cube cores:
-    # - Decode M<=16 with wide N (e.g., N=7168): tn=128 gives 56 blocks = exact 2 waves on 28 cores.
-    # - Decode M in 17..32 with narrow N (e.g., N=1536): tn=64 gives 24 blocks vs 12 blocks.
-    # - Small/unaligned N (< 1536, e.g., N=1000): tn=64 reduces N-padding waste and boosts occupancy.
-    if shape_m <= 16 and shape_n >= 6144:
-        selected["tn"] = 128
-        selected["l0_tk"] = 128
-    elif 17 <= shape_m <= 32 and shape_n <= 1792 and shape_n >= 64:
-        selected["tn"] = 64
-        selected["l0_tk"] = 256
-    elif shape_n < 1536 and shape_n >= 64 and selected["tn"] > 64:
-        selected["tn"] = 64
-        selected["l0_tk"] = 128
+    if shape_m <= 128:
+        # Decode & small-batch single-wave regime (28 AIC cores): zero cross_preload overhead.
+        if shape_m <= 16:
+            tm = 16
+        elif shape_m <= 32:
+            tm = 32
+        elif shape_m <= 64:
+            tm = 64
+        else:
+            tm = 128
 
-    return selected
+        if shape_n >= 6144:
+            # e.g. N=7168 -> 28 blocks = exact 1 wave on 28 AIC cores.
+            tn = 256
+            tk = 128 if shape_m <= 32 else 256
+            l0_tk = 128
+        elif 3584 <= shape_n <= 4480:
+            # e.g. N=4096 -> ceil(4096/160)=26 blocks = single wave, zero-pad fixed_b_layout.
+            tn = 160
+            tk = 256
+            l0_tk = 128
+        elif 1280 <= shape_n <= 2048:
+            # e.g. N=1536 -> 24 blocks = single wave, wide tk=512 when K>=4096.
+            tn = 64
+            tk = 512 if (shape_k >= 4096 and shape_k % 512 == 0) else 256
+            l0_tk = 256 if tk >= 256 and 2 * tm * 256 <= 65536 and 2 * 256 * tn <= 65536 else 128
+        elif shape_n < 1280:
+            # Small/unaligned N (e.g., 256, 1000): tn=64 maximizes occupancy & cuts padding.
+            tn = 64
+            tk = 256 if shape_k >= 256 else 128
+            l0_tk = 128
+        else:
+            # Intermediate N in (2048, 3584) or (4480, 6144): target <=28 blocks.
+            tn = 128 if shape_n <= 3584 else 256
+            tk = 256
+            l0_tk = 128
+
+        cfg.update(
+            tm=tm,
+            tn=tn,
+            tk=tk,
+            l0_tk=l0_tk,
+            swizzle_m=1,
+            swizzle_dir=0,
+            tail_split_m=1,
+            l0c_stages=1,
+            cross_preload=0,
+        )
+    elif shape_m <= 512:
+        # Mid-Prefill (M=256, 512).
+        if shape_m <= 256 and 3584 <= shape_n <= 4480:
+            # 256x4096: 256x160 = 26 single-wave blocks (0.977x of AOT!).
+            cfg.update(
+                tm=256,
+                tn=160,
+                tk=256,
+                l0_tk=128,
+                swizzle_m=1,
+                swizzle_dir=0,
+                tail_split_m=1,
+                l0c_stages=1,
+                cross_preload=0,
+            )
+        elif shape_n >= 6144:
+            # 256x7168: 128x256 L0C Ping-Pong = 56 blocks (2 exact waves, 0.982x of AOT!).
+            cfg.update(
+                tm=128,
+                tn=256,
+                tk=256,
+                l0_tk=128,
+                swizzle_m=2 if shape_m <= 256 else 4,
+                swizzle_dir=1 if shape_m > 256 else 0,
+                tail_split_m=1,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+        elif 1280 <= shape_n <= 2048:
+            # 256x1536: 128x128 L0C Ping-Pong = 24 blocks (0.872x of AOT).
+            cfg.update(
+                tm=128,
+                tn=128,
+                tk=256,
+                l0_tk=128,
+                swizzle_m=2,
+                swizzle_dir=0,
+                tail_split_m=1,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+        elif shape_n < 1280:
+            cfg.update(
+                tm=128,
+                tn=64,
+                tk=256 if shape_k >= 256 else 128,
+                l0_tk=128,
+                swizzle_m=2,
+                swizzle_dir=0,
+                tail_split_m=1,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+        else:
+            cfg.update(
+                tm=128,
+                tn=256,
+                tk=256,
+                l0_tk=128,
+                swizzle_m=4,
+                swizzle_dir=1,
+                tail_split_m=2,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+    else:
+        # Large-Prefill (M >= 513, e.g., 1024, 2048, 4096):
+        # W4A8 asymmetric-bandwidth 128x256 L0C Ping-Pong + N-group swizzle!
+        if shape_n >= 6144:
+            cfg.update(
+                tm=128,
+                tn=256,
+                tk=256,
+                l0_tk=128,
+                swizzle_m=4,
+                swizzle_dir=1,
+                tail_split_m=1,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+        elif shape_n >= 2048:
+            cfg.update(
+                tm=128,
+                tn=256,
+                tk=256,
+                l0_tk=128,
+                swizzle_m=4,
+                swizzle_dir=1,
+                tail_split_m=2,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+        elif shape_n >= 1280:
+            # Narrow N (e.g., 1536): 256x128 PP for M>=2048 (0.962x), 128x256 PP for M=1024 (0.880x).
+            if shape_m >= 2048:
+                cfg.update(
+                    tm=256,
+                    tn=128,
+                    tk=256,
+                    l0_tk=128,
+                    swizzle_m=8,
+                    swizzle_dir=0,
+                    tail_split_m=1,
+                    l0c_stages=2,
+                    cross_preload=1,
+                )
+            else:
+                cfg.update(
+                    tm=128,
+                    tn=256,
+                    tk=256,
+                    l0_tk=128,
+                    swizzle_m=8,
+                    swizzle_dir=0,
+                    tail_split_m=1,
+                    l0c_stages=2,
+                    cross_preload=1,
+                )
+        else:
+            cfg.update(
+                tm=128,
+                tn=64,
+                tk=256 if shape_k >= 256 else 128,
+                l0_tk=128,
+                swizzle_m=4,
+                swizzle_dir=0,
+                tail_split_m=1,
+                l0c_stages=2,
+                cross_preload=1,
+            )
+
+    # Ensure tk fits K cleanly when K is small (e.g. K=256 in unit tests).
+    if shape_k < cfg["tk"]:
+        cfg["tk"] = 128
+        cfg["l0_tk"] = min(cfg["l0_tk"], 128)
+    if 2 * cfg["tm"] * cfg["l0_tk"] > 65536 or 2 * cfg["l0_tk"] * cfg["tn"] > 65536:
+        cfg["l0_tk"] = 64
+    if 2 * cfg["tm"] * cfg["tn"] * 4 > 256 * 1024:
+        cfg["l0c_stages"] = 1
+
+    # Fit L1 safely (adjust credits/scale_k_mult).
+    while cfg["credits"] > 2 and (2 * cfg["tm"] * cfg["tk"] + cfg["credits"] * cfg["tk"] * cfg["tn"] > 440 * 1024):
+        cfg["credits"] -= 1
+    cfg["scale_k_mult"] = _pick_scale_k_mult(cfg["tm"], cfg["tn"], cfg["tk"], shape_k, cfg["credits"])
+
+    # Fit UB safely per AIV subblock.
+    kn = cfg["tk"] // (2 if cfg["dual"] else 1)
+    while cfg["ub_stages"] > 2 and cfg["ub_stages"] * (cfg["tn"] * kn * 3 // 2) > 224 * 1024:
+        cfg["ub_stages"] -= 1
+
+    return cfg
 
 
 def get_ascend950_heuristics_config(

@@ -24,7 +24,7 @@ if os.path.isdir(MX_DIR) and MX_DIR not in sys.path:
 import gen_data  # noqa: E402
 
 from humming_npu.kernels.w4a8_mxfp_tla import run_w4a8_mxfp_tla  # noqa: E402
-from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn  # noqa: E402
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn, shift_e8m0_weight_scale  # noqa: E402
 
 
 def make_data(m: int, n: int, k: int, with_bias: bool, seed: int = 0):
@@ -36,6 +36,7 @@ def make_data(m: int, n: int, k: int, with_bias: bool, seed: int = 0):
     weight_u8 = qb.contiguous().view(torch.uint8).npu()
     weight_zn = pack_fp4_weight_to_zn(weight_u8)
     weight_scale_u8 = sb.contiguous().view(torch.uint8).transpose(0, 1).contiguous().npu()
+    weight_scale_shifted = shift_e8m0_weight_scale(weight_scale_u8)
     a_fp8 = qa.contiguous().npu()
     sa_u8 = sa.contiguous().view(torch.uint8).npu()
     ref = (a_ref @ b_ref).to(torch.float32)
@@ -50,6 +51,7 @@ def make_data(m: int, n: int, k: int, with_bias: bool, seed: int = 0):
         "weight_u8": weight_u8,
         "weight_zn": weight_zn,
         "weight_scale_u8": weight_scale_u8,
+        "weight_scale_shifted": weight_scale_shifted,
         "bias": bias_bf16,
         "ref": ref,
     }
@@ -88,7 +90,7 @@ def run_jit(
         inputs=data["a_fp8"],
         input_scale=data["sa_u8"],
         weight=data["weight_zn"],
-        weight_scale=data["weight_scale_u8"],
+        weight_scale=data["weight_scale_shifted"],
         bias=data["bias"] if with_bias else None,
         outputs=outputs,
         output_dtype=torch.bfloat16,

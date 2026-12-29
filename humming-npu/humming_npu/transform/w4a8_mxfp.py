@@ -28,6 +28,20 @@ from typing import Any
 
 import torch
 
+# Exact exponent bias offset canceling the 2^(-6) factor of ShiftW4ToW8
+# (FP4 E2M1 bias=1 -> FP8 E4M3FN bias=7 => 2^(1-7) = 2^(-6)).
+E8M0_SHIFT_W4_TO_W8_BIAS = 6
+
+
+def shift_e8m0_weight_scale(
+    weight_scale: torch.Tensor,
+    delta: int = E8M0_SHIFT_W4_TO_W8_BIAS,
+) -> torch.Tensor:
+    """Add +6 to unsigned E8M0 exponents offline to cancel the exact 2^(-6) factor of ShiftW4ToW8."""
+    u8 = weight_scale.view(torch.uint8)
+    shifted = (u8.to(torch.int16) + delta).clamp_(0, 254).to(torch.uint8)
+    return shifted.view(torch.int8).contiguous()
+
 
 def pack_fp4_weight_to_zn(weight_nk2: torch.Tensor) -> torch.Tensor:
     """Pack contiguous `(N, K // 2)` uint8/int8 FP4 weight into tile-independent `(K // 32, N * 16)` zN int8."""
@@ -115,9 +129,10 @@ def transform_w4a8_mxfp_tensors(
 
     out["weight"] = _normalize_fp4_weight_to_zn_int8(out["weight"], shape_n, shape_k)
     if "weight_scale" in out and out["weight_scale"] is not None:
-        out["weight_scale"] = _normalize_e8m0_weight_scale(
+        norm_scale = _normalize_e8m0_weight_scale(
             out["weight_scale"], shape_n, shape_k, group_size=group_size
         )
+        out["weight_scale"] = shift_e8m0_weight_scale(norm_scale)
     if "bias" in out and out["bias"] is not None:
         bias = out["bias"]
         if bias.ndim == 2 and bias.shape[0] == 1:

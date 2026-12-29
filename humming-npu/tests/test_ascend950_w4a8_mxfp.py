@@ -25,7 +25,7 @@ from humming.tune import get_heuristics_config
 from humming_npu.backend import NpuHummingBackend
 from humming_npu.cache import SafeCatlassCompileCache
 from humming_npu.kernels.w4a8_mxfp_tla import run_w4a8_mxfp_tla, set_default_compile_cache
-from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn, shift_e8m0_weight_scale
 
 # Add CATLASS mx_mmad gen_data helper when running in 179 container.
 _CATLASS_MX_DIR = "/workspace/catlass-src/examples/python/tla_dsl/tla/kernel/matmul/mx_mmad"
@@ -190,6 +190,7 @@ def test_concurrency_8_threads_cold_start():
         cache = SafeCatlassCompileCache(tmpdir)
         data = _make_w4a8_test_data(16, 256, 256, with_bias=False, seed=7)
         weight_zn = pack_fp4_weight_to_zn(data["weight_u8"])
+        ws_shifted = shift_e8m0_weight_scale(data["weight_scale_u8"])
 
         def worker(tid: int) -> torch.Tensor:
             torch.npu.set_device(0)
@@ -197,7 +198,7 @@ def test_concurrency_8_threads_cold_start():
                 inputs=data["a_fp8"],
                 input_scale=data["sa_u8"],
                 weight=weight_zn,
-                weight_scale=data["weight_scale_u8"].view(torch.int8),
+                weight_scale=ws_shifted,
                 output_dtype=torch.bfloat16,
                 tm=128,
                 tn=128,
@@ -227,11 +228,12 @@ def _mp_worker(args: tuple[int, str, int]) -> float:
     cache = SafeCatlassCompileCache(cache_dir)
     data = _make_w4a8_test_data(16, 256, 256, with_bias=False, seed=11)
     weight_zn = pack_fp4_weight_to_zn(data["weight_u8"])
+    ws_shifted = shift_e8m0_weight_scale(data["weight_scale_u8"])
     out = run_w4a8_mxfp_tla(
         inputs=data["a_fp8"],
         input_scale=data["sa_u8"],
         weight=weight_zn,
-        weight_scale=data["weight_scale_u8"].view(torch.int8),
+        weight_scale=ws_shifted,
         output_dtype=torch.bfloat16,
         tm=128,
         tn=128,
@@ -320,3 +322,43 @@ def test_fake_tensor_and_npugraph_capture():
     g.replay()
     torch.npu.synchronize()
     torch.testing.assert_close(static_out.float().cpu(), warmup_out.float().cpu())
+
+
+def test_fast_acl_launch_async_queue_ordering():
+    """Verify Direct ACL fast-launch drains torch_npu async task queue (zero race with prior ops)."""
+    data = _make_w4a8_test_data(16, 4096, 4096, with_bias=False, seed=123)
+    weight_zn = pack_fp4_weight_to_zn(data["weight_u8"])
+    ws_shifted = shift_e8m0_weight_scale(data["weight_scale_u8"])
+    out_ref = _aot_w4a8_reference(data["a_fp8"], data["sa_u8"], data["weight_u8"], data["weight_scale_u8"])
+    torch.npu.synchronize()
+
+    # Warm up once to bind the thread-local Direct ACL fast-launch plan.
+    out_buf = torch.empty((16, 4096), dtype=torch.bfloat16, device="npu:0")
+    run_w4a8_mxfp_tla(
+        inputs=data["a_fp8"],
+        input_scale=data["sa_u8"],
+        weight=weight_zn,
+        weight_scale=ws_shifted,
+        outputs=out_buf,
+    )
+    torch.npu.synchronize()
+
+    # Queue heavy PyTorch ops + in-place input/output mutations WITHOUT manual sync before fast-launch.
+    a_dyn = torch.empty_like(data["a_fp8"])
+    for _ in range(3):
+        dummy = torch.ones((512, 512), dtype=torch.bfloat16, device="npu:0")
+        for _ in range(25):
+            dummy = dummy * 1.0001
+        a_dyn.view(torch.int8).zero_()
+        a_dyn.view(torch.int8).copy_(data["a_fp8"].view(torch.int8))
+        out_buf.fill_(99.0)
+        run_w4a8_mxfp_tla(
+            inputs=a_dyn,
+            input_scale=data["sa_u8"],
+            weight=weight_zn,
+            weight_scale=ws_shifted,
+            outputs=out_buf,
+        )
+        torch.npu.synchronize()
+        rel = (out_buf.float() - out_ref.float()).norm().item() / max(out_ref.float().norm().item(), 1e-12)
+        assert rel == 0.0, f"Async queue race detected: rel_aot={rel}"

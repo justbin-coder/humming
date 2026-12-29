@@ -32,7 +32,7 @@ if os.path.isdir(MX_DIR) and MX_DIR not in sys.path:
 import gen_data  # noqa: E402
 
 from humming_npu.kernels.w4a8_mxfp_tla import run_w4a8_mxfp_tla  # noqa: E402
-from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn  # noqa: E402
+from humming_npu.transform.w4a8_mxfp import pack_fp4_weight_to_zn, shift_e8m0_weight_scale  # noqa: E402
 from humming_npu.tune.heuristics_950 import select_w4a8_tiling_for_m  # noqa: E402
 
 STANDARD_NK = [(4096, 4096), (7168, 4096), (1536, 7168)]
@@ -51,6 +51,7 @@ def make_w4a8_inputs(m: int, n: int, k: int, *, with_bias: bool = False, seed: i
     weight_u8 = qb.contiguous().view(torch.uint8).npu()
     weight_zn_i8 = pack_fp4_weight_to_zn(weight_u8)
     weight_scale_u8 = sb.contiguous().view(torch.uint8).transpose(0, 1).contiguous().npu()
+    weight_scale_shifted_i8 = shift_e8m0_weight_scale(weight_scale_u8)
     ref_f32 = (a_ref @ b_ref).to(torch.float32)
 
     bias_bf16 = None
@@ -67,7 +68,7 @@ def make_w4a8_inputs(m: int, n: int, k: int, *, with_bias: bool = False, seed: i
         "weight_u8": weight_u8,
         "weight_scale_u8": weight_scale_u8,
         "weight_zn_i8": weight_zn_i8,
-        "weight_scale_i8": weight_scale_u8.view(torch.int8),
+        "weight_scale_i8": weight_scale_shifted_i8,
         "bias_bf16": bias_bf16,
         "bias_f32": bias_f32,
         "ref_f32": ref_f32,
@@ -241,7 +242,8 @@ def eval_case(
     )
 
     jit_eager = time_eager(run_jit, iters=iters)
-    jit_graph_us = time_npugraph(run_jit)
+    graph_calls = 15 if (m * n * k >= 4096 * 4096 * 4096) else 30
+    jit_graph_us = time_npugraph(run_jit, calls=graph_calls)
 
     entry: dict[str, Any] = {
         "case_id": case_id,
@@ -295,7 +297,7 @@ def eval_case(
             return call_aot(data["a_fp8"], aot_t)
 
         aot_eager = time_eager(run_aot, iters=iters)
-        aot_graph_us = time_npugraph(run_aot)
+        aot_graph_us = time_npugraph(run_aot, calls=graph_calls)
         entry["aot"] = {
             **aot_eager,
             "npugraph_replay_us": aot_graph_us,
@@ -315,11 +317,12 @@ def eval_case(
         entry["ratio_jit_over_aot"] = None
 
     sp_g = entry["speedup_vs_aot"]["npugraph"] if entry.get("speedup_vs_aot") else "N/A"
+    sp_e = entry["speedup_vs_aot"]["e2e"] if entry.get("speedup_vs_aot") else "N/A"
     print(
         f"[{case_id}] M={m:4d} N={n:4d} K={k:4d} | "
-        f"JIT graph={jit_graph_us:6.1f}us e2e={jit_eager['e2e_median_us']:6.1f}us | "
+        f"JIT graph={jit_graph_us:6.2f}us e2e={jit_eager['e2e_median_us']:6.1f}us | "
         f"AOT graph={entry['aot'].get('npugraph_replay_us', 'ERR')} e2e={entry['aot'].get('e2e_median_us', 'ERR')} | "
-        f"speedup(AOT/JIT)={sp_g}x rel_aot={entry['accuracy'].get('rel_l2_vs_aot', 'N/A')}",
+        f"sp_graph={sp_g}x sp_e2e={sp_e}x rel_aot={entry['accuracy'].get('rel_l2_vs_aot', 'N/A')}",
         flush=True,
     )
     return entry
@@ -386,12 +389,16 @@ def main() -> None:
         )
     )
 
-    # Profile final best JIT vs AOT on M=16 and M=4096 (4096x4096)
-    for m in (16, 4096):
-        data = make_w4a8_inputs(m, 4096, 4096, seed=77 + m)
-        out_buf = torch.empty((m, 4096), dtype=torch.bfloat16, device="npu:0")
-        aot_t = prepare_aot_tensors(data, m, 4096, 4096)
-        report["profiles"][f"jit_m{m}_4096x4096"] = profile_kernel(
+    # Profile final best JIT vs AOT on M=16 (4096^2), M=4096 (4096^2), and M=4096 (7168x4096)
+    for m, n, k, tag in [
+        (16, 4096, 4096, "m16_4096x4096"),
+        (4096, 4096, 4096, "m4096_4096x4096"),
+        (4096, 7168, 4096, "m4096_7168x4096"),
+    ]:
+        data = make_w4a8_inputs(m, n, k, seed=77 + m + n)
+        out_buf = torch.empty((m, n), dtype=torch.bfloat16, device="npu:0")
+        aot_t = prepare_aot_tensors(data, m, n, k)
+        report["profiles"][f"jit_{tag}"] = profile_kernel(
             lambda: run_w4a8_mxfp_tla(
                 inputs=data["a_fp8"],
                 input_scale=data["sa_u8"],
@@ -402,12 +409,12 @@ def main() -> None:
                 block_num=28,
             ),
             "w4a8_mx_matmul",
-            f"/tmp/prof_final_jit_m{m}",
+            f"/tmp/prof_final_jit_{tag}",
         )
-        report["profiles"][f"aot_m{m}_4096x4096"] = profile_kernel(
+        report["profiles"][f"aot_{tag}"] = profile_kernel(
             lambda: call_aot(data["a_fp8"], aot_t),
             "QuantBatchMatmulV4",
-            f"/tmp/prof_final_aot_m{m}",
+            f"/tmp/prof_final_aot_{tag}",
         )
 
     Path(args.output).write_text(json.dumps(report, indent=2) + "\n")

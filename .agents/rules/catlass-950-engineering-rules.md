@@ -27,6 +27,7 @@
 
 ## 铁律 4：技能与知识库联动规范
 - **主工作流 Skill（Python TLA 算子必用）**：`catlass-python-workflow`、`catlass-python-design`、`catlass-python-develop`、`catlass-python-optimize`、`catlass-python-bench`、`catlass-python-code-review`、`catlass-python-knowledge`。
+- **950 进阶实机调优 Skill（必读）**：`catlass-ascend950-advanced-tricks`（沉淀官方 Skill 与 `cannbot-knowledge` 尚未覆盖的 9 项 950 实机高价值 Trick：`ShiftW4ToW8_Wide512 + E8M0+6`、单调环 4-credit L1B / 4-stage UB、W4A8 非对称带宽 `128×256` L0C Ping-Pong + N-Group Swizzle、`unit_flag=3` `FIX→CUBE` Flag + 跨 Tile 预取、零 Padding `fixed_b_layout` 单波 `tn=160`、Direct ACL Fast-Launch + `_npu_getCurrentRawStream` 队列排空、AST Preprocessor 避坑）。
 - **配套只读知识库**：`CANNBOT_KNOWLEDGE_ROOT=.cannbot/cannbot-knowledge/knowledge/ops/catlass-dsl`（首次拉仓执行 `scripts/setup_ascend_agent_env.sh`）。
 - **框架/平台辅助 Skill（按需加载）**：`torch-custom-ops-guide`、`torch-npugraph-ex-compile-error-diagnosis`、`npu-arch`、`ops-precision-standard`、`ops-profiling`、`npu-op-benchmark`、`vllm-ascend`（`catlass-operator-design` 仅作 C++ 模板参考）。
 
