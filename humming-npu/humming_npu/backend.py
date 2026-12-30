@@ -11,16 +11,19 @@ from humming import dtypes
 from humming.backends.base import DeviceInfoProtocol, HummingBackend
 
 from humming_npu.device import NpuDeviceInfo, query_npu_device_info
+from humming_npu.kernels.w4a4_mxfp4_tla import register_w4a4_npu_custom_ops
 from humming_npu.kernels.w4a8_mxfp_tla import dtype_to_id, register_npu_custom_ops
+from humming_npu.transform.w4a4_mxfp4 import transform_w4a4_mxfp4_tensors
 from humming_npu.transform.w4a8_mxfp import transform_w4a8_mxfp_tensors
-from humming_npu.tune.heuristics_950 import get_ascend950_heuristics_config, select_w4a8_tiling_for_m
+from humming_npu.tune.heuristics_950 import get_ascend950_heuristics_config
 
 
 @torch.compiler.assume_constant_result
-def _parse_output_dtype_id(layer_config: str) -> int:
+def _parse_layer_meta(layer_config: str) -> tuple[int, bool]:
     cfg = json.loads(layer_config)
     c_dtype = dtypes.DataType.from_str(cfg["c_dtype"])
-    return dtype_to_id(dtypes.torch_dtype_map[c_dtype])
+    a_dtype = dtypes.DataType.from_str(cfg["a_dtype"])
+    return dtype_to_id(dtypes.torch_dtype_map[c_dtype]), (a_dtype == dtypes.float4e2m1)
 
 
 @torch.compiler.assume_constant_result
@@ -49,6 +52,7 @@ class NpuHummingBackend(HummingBackend):
     def __init__(self) -> None:
         self._device_info_cache: dict[int, NpuDeviceInfo] = {}
         register_npu_custom_ops()
+        register_w4a4_npu_custom_ops()
 
     @classmethod
     def is_available(cls) -> bool:
@@ -85,19 +89,21 @@ class NpuHummingBackend(HummingBackend):
         if param_dtype is not None and param_dtype not in (torch.bfloat16, torch.float16, torch.float32):
             return False
 
-        # Stage 2/3 primary target: W4A8 MXFP (MXFP4 weight x MXFP8 activation, group_size=32).
+        # Supported Ascend 950 MXFP baselines:
+        # 1. W4A4 MXFP4 (MXFP4 weight x MXFP4 activation, E8M0 group_size=32, pure Cube)
+        # 2. W4A8 MXFP  (MXFP4 weight x MXFP8 activation, E8M0 group_size=32, ShiftW4ToW8)
         is_mxfp4_weight = (
             weight_schema.b_dtype == dtypes.float4e2m1
             and weight_schema.bs_dtype == dtypes.float8e8m0
             and int(weight_schema.weight_scale_group_size) == 32
             and not weight_schema.has_zero_point
         )
-        is_mxfp8_input = (
-            input_schema.a_dtype == dtypes.float8e4m3
+        is_supported_mx_input = (
+            input_schema.a_dtype in (dtypes.float4e2m1, dtypes.float8e4m3)
             and int(input_schema.input_scale_group_size) == 32
             and input_schema.input_scale_dtype in (None, dtypes.float8e8m0)
         )
-        return is_mxfp4_weight and is_mxfp8_input
+        return is_mxfp4_weight and is_supported_mx_input
 
     def transform_tensors(
         self,
@@ -107,6 +113,13 @@ class NpuHummingBackend(HummingBackend):
         already_padded: bool = False,
         allow_inplace: bool = False,
     ) -> dict[str, torch.Tensor]:
+        if getattr(layer_config, "a_dtype", None) == dtypes.float4e2m1:
+            return transform_w4a4_mxfp4_tensors(
+                layer_config,
+                tensors,
+                already_padded=already_padded,
+                allow_inplace=allow_inplace,
+            )
         return transform_w4a8_mxfp_tensors(
             layer_config,
             tensors,
@@ -156,6 +169,15 @@ class NpuHummingBackend(HummingBackend):
                 block_size=32,
             )
             return qx, scale, None
+        if quant_dtype == "float4e2m1" and group_size == 32:
+            qx, scale = torch_npu.npu_dynamic_mx_quant(
+                inputs.contiguous(),
+                axis=-1,
+                round_mode="rint",
+                dst_type=torch_npu.float4_e2m1fn_x2,
+                block_size=32,
+            )
+            return qx, scale, None
 
         raise NotImplementedError(
             f"Unsupported Ascend 950 process_input config: quant_mode={quant_mode}, "
@@ -178,10 +200,11 @@ class NpuHummingBackend(HummingBackend):
         bias = kwargs.get("bias")
         outputs = kwargs.get("outputs")
         tuning_config = kwargs.get("tuning_config")
-        out_dtype_id = _parse_output_dtype_id(layer_config)
+        out_dtype_id, is_w4a4 = _parse_layer_meta(layer_config)
         tm, tn, tk, block_num, swizzle_m = _parse_tuning_override(tuning_config)
 
-        result = torch.ops.humming.npu_w4a8_mxfp_gemm(
+        op = torch.ops.humming.npu_w4a4_mxfp4_gemm if is_w4a4 else torch.ops.humming.npu_w4a8_mxfp_gemm
+        result = op(
             inputs,
             input_scale,
             weight,

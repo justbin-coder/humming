@@ -51,3 +51,20 @@ Knowledge, Rules & Source Audits Applied:
 2. **W4A8 Asymmetric-Bandwidth `128×256` L0C Ping-Pong + N-Group Swizzle**: Exploited W4A8's 2:1 `A:B` byte ratio (`FP8` vs `FP4`) to cut `aic_mte2` from `94% → 80%`, raising `aic_mac` to **`95.2%–96.5%`** and beating AOT on `4096×7168×4096` NPUGraph (`1.116×`).
 3. **Zero-Pad `fixed_b_layout` Single-Wave `tn=160`**: Eliminated offline weight padding, runtime padding, and runtime cropping on `N=4096` (including 1D bias!), boosting `M=1..32` (`0.77×–0.81×`) and `256×4096²` (`0.972×`).
 4. **Direct ACL Fast-Launch + `_npu_getCurrentRawStream` Queue Drain**: Cut Eager host overhead from `~300 µs → ~78 µs` (`3.4×` faster Eager across all 24 shapes, `0.788×–0.968×` vs AOT), with thread-local ctypes ABI buffers and zero async queue race (`rel == 0.0`).
+
+
+---
+
+# Ascend 950PR W4A4 MXFP4 (Pure-Cube Baseline) Iteration Log
+
+> Selected via 4-way Humming ∩ CANN 9.2.1 AOT probe (`W4A4 MXFP4` / `W8A8 MXFP8` / `W4A16 INT4×BF16` / `MoE Grouped W4A4`):
+> **`Float4E2M1 × Float4E2M1` (`E8M0, gs=32`, BF16 output)** runs 100% on Cube (`aiv_vec = 0%`) and leverages offline `nZ` FP4 pre-packing (`REGISTER_GM_TO_L1(nZ, nZ, float4_e2m1x2_t)`) which CANN 9.2.1 `npu_format_cast` does not yet support (`errno 561103`).
+
+## W4A4 MXFP4 Optimization Progression (`rel_aot = 0.000000` across ALL 27 shapes)
+
+| Round | Target Regime | Key Optimization | Representative Result (Graph µs) | Speedup vs CANN 9.2.1 AOT (`AOT/JIT`) |
+|---|---|---|---|---|
+| **Round 1 (Day-0)** | Decode (`M ≤ 32`) + Mid (`M = 256`) | Pure-Cube offline `nZ` FP4 + `Int8` byte-stride `recast_ptr` + single-wave `tn=160/256/64` + zero-pad `N%16==0` | `16×7168×4096`: **`6.37` vs `20.15`**; `16×4096²`: **`5.04` vs `11.52`**; `256×7168`: **`14.58` vs `18.82`** | **`3.16×` / `2.29×` / `1.29×` (Peak `3.47×` on `4×7168`)** |
+| **Round 2** | Large Prefill (`M ≥ 1024`) | `AL1-Full-Load` (`128×256` L0C Ping-Pong, full 256KB `A` pinned in L1) | `4096×7168`: `171.8` vs `163.8`; `4096³`: `105.7` vs `97.3` | `0.954×` / `0.921×` |
+| **Round 3–4** | Large Prefill (`K = 7168` / `M = 1024`) | Pure Bidirectional hardware `unit_flag=3` (`use_fix_flag=0`, 50× stress `max_rel=0.000000`) + `l0_tk=256` (`mte1=45%`) + M-TailSplit | `4096×1536×7168`: **`67.48` vs `66.48`**; `1024×4096²`: **`30.58` vs `29.10`** | **`0.985×`** / **`0.952×`** |
+| **Round 5–6 (Final)** | Large Prefill (`K ≤ 4096`) | **Balanced On-The-Fly `AL1-Full-Load`** (contiguous snake partition + on-the-fly `A` load in `kk` + 2-stage L0C PP) | `4096×7168`: **`168.57` vs `163.44`**; `4096³`: **`101.99` vs `96.86`**; `1024×7168`: **`45.80` vs `44.22`** | **`0.970×`** / **`0.950×`** / **`0.966×`** |

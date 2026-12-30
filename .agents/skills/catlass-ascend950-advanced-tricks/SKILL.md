@@ -140,3 +140,54 @@ When `total_blocks % 28 > 0` and `tail_blocks * tail_split_m <= 28`, split ONLY 
 1. **`Constexpr` `if` branches**: Always write `if _tiling.flag:` directly (not `x = _tiling.flag; if x:`), AND **pre-initialize every scalar variable assigned inside an `if` that is read after the `if`** (e.g., `block_col = c0`), because the AST preprocessor validates dynamic-if variable defs before evaluating dataclass constexpr fields.
 2. **`origin_shape` type**: `tla.make_layout(..., origin_shape=...)` rejects raw Python tuples from `tensor.origin_shape`; always wrap as `tla.make_shape(t.origin_shape[0], t.origin_shape[1])`.
 3. **NPUGraph stream capture**: Never capture `stream = torch.npu.current_stream()` outside `with torch.npu.graph(g):` — always query `current_stream` / `_npu_getCurrentRawStream` **inside** the launch function, otherwise the kernel runs on the default stream and the graph captures zero ops!
+
+
+---
+
+## Trick 10: Pure-Cube Offline `nZ` FP4 Pre-Packing Bypassing CANN 9.2.1 `npu_format_cast` Gap
+
+**Problem**: On Ascend 950PR CANN 9.2.1, `torch_npu.npu_format_cast(..., 29, customize_dtype=float4_e2m1fn_x2)` fails (`errno 561103` / `aclnnNpuFormatCast not support recovery format`), forcing CANN AOT W4A4 onto ND weight layout. Meanwhile CATLASS 2.3.0 natively registers `REGISTER_GM_TO_L1(nZ, nZ, float4_e2m1x2_t)`.
+
+**1-Line NPU Offline Packer** (bit-exact with `host_nd2nz(w_nk2, "zN")` for `(K, N)` column-major FP4):
+```python
+# Input: (N, K // 2) uint8/int8 -> pad N to 16, K//2 to 32
+n1, k1 = n_pad // 16, hk_pad // 32
+w_nz = w_i8.reshape(n1, 16, k1, 32).permute(2, 0, 1, 3).contiguous()
+# IMPORTANT: `from_dlpack(..., layout_tag=tla.arch.nZ)` requires a flat 1-D (or 4D) buffer!
+w_nz_1d = w_nz.reshape(-1)
+```
+**Key Benefits**:
+1. Works natively with unaligned single-wave `tn=160` on `N=4096` (`4096 % 160 = 96`) with **ZERO offline weight pad, ZERO runtime pad, ZERO output crop** (`rel_aot = 0.000000`).
+2. Cuts Decode `16×4096²` latency by `13%` (`5.76 µs → 5.04 µs`, **`2.29×` faster than CANN AOT**; `16×7168×4096` hits `6.37 µs`, **`3.16×` faster than CANN AOT**; `4×7168×4096` hits **`3.47×`**!).
+
+---
+
+## Trick 11: Byte-Denominated `Int8` L1/L0 Buffers + `tla.recast_ptr(..., tla.Float4E2M1)`
+
+For sub-byte `Float4E2M1` tensors in Pure-Cube W4A4 kernels, allocate `L1A/L1B/L0A/L0B` as `tla.Int8` with exact half-element byte strides (`tm * tk // 2`, `tk * tn // 2`, `tm * l0_tk // 2`, `l0_tk * tn // 2`) and wrap every ping-pong slot via `tla.recast_ptr(ptr + slot * bytes, dtype=tla.Float4E2M1)`:
+- Eliminates sub-byte pointer offset ambiguity;
+- Packs `2 × (256 × 256 / 2) = 64 KB` exact full double-buffered `l0_tk=256` into `64 KB` L0A and L0B (`mte1` drops from `72% → 45%`!).
+
+---
+
+## Trick 12: Pure Bidirectional Hardware `unit_flag=3` on Single-L0C `256×256` (`use_fix_flag=0`)
+
+**Problem**: On `256×256` tiles (`L0C = 256 KB`, only 1 L0C stage fits), even a unidirectional `tla.flag(FIX, CUBE)` forces tile `t+1` to stall until the ENTIRE previous Fixpipe finishes (`+5–10 µs` on Prefill).
+
+**Fix**: Remove `f_l0c_free` entirely on single-L0C tiles (`l0c_stages=1, use_fix_flag=0`) and let hardware bidirectional `unit_flag` synchronize L0C at fractal granularity:
+```python
+unit_flag = 3 if is_last else (2 if init_c else 0)
+tla.mmad_mx(t_l0c, t_l0a, t_l0b, init_c=init_c, unit_flag=unit_flag)
+...
+tla.copy(gm_c_t, t_l0c, tla.params.CopyL0C2DstParams(unit_flag=3))
+```
+**Verified Impact**: `4096×1536×7168` (`256×256, ts=2`) drops from `72.5 µs → 67.5 µs` (**`0.985×`** vs CANN AOT); verified with **50/50 randomized stress runs (`max_rel = 0.000000`, zero race)**.
+
+---
+
+## Trick 13: Balanced On-The-Fly `AL1-Full-Load` (`128×256` + L0C Ping-Pong) for `K ≤ 4096` Prefill
+
+When `K ≤ 4096` (`M ≥ 1024, N ≥ 4096`), a full `128 × 4096` FP4 A-row (`256 KB`) + `SA` (`16 KB`) + double-buffered `B` (`128 KB`) + double-buffered `SB` (`64 KB`) fits in `464 KB ≤ 512 KB` L1:
+1. **Contiguous Balanced Partition** (`[start_t, end_t)` across `grid_m * grid_n`, snake-ordered along `N`): avoids the `2×` core load imbalance of naive `row_idx = bidx..grid_m` when `grid_m % 28 != 0` (`32 % 28 = 4`!).
+2. **On-The-Fly `A` Loading (`is_new_row`)**: on the first tile of each new row, load `A[row, kk+1]` chunk-by-chunk inside the `kk` loop alongside `B` prefetch (eliminating the `~6–8 µs` synchronous 256 KB cold-start `A` stall!).
+3. Combined with `2 × 128 KB` L0C Ping-Pong, drops `4096×7168×4096` from `173.4 µs → 168.5 µs` (**`0.970×`** vs AOT) and `4096³` from `103.8 µs → 102.0 µs` (**`0.950×`** vs AOT), `rel_aot = 0.000000`.

@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Humming 仓适配与 Mamba 生态适配进展</title>
+  <style>
+    :root {
+      --bg: #F5F5F7;
+      --card: #FFFFFF;
+      --red: #C7000B;
+      --red-soft: #FDF3F3;
+      --red-badge: #FAE6E7;
+      --neutral-box: #F5F6F8;
+      --pill-bg: #F2F3F5;
+      --ink: #18181B;
+      --body: #3F3F46;
+      --muted: #6B7280;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #1C1C1E;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      font-family: "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .stage-wrapper {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .slide {
+      width: 1920px;
+      height: 1080px;
+      background: var(--bg);
+      position: relative;
+      transform-origin: center center;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    .top-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 10px;
+      background: var(--red);
+    }
+
+    .header {
+      position: absolute;
+      top: 40px;
+      left: 79px;
+      right: 79px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+    }
+
+    .title {
+      font-size: 54px;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.5px;
+      line-height: 1.25;
+    }
+
+    .subtitle {
+      margin-top: 12px;
+      font-size: 27px;
+      font-weight: 400;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .hw-badge {
+      margin-top: 8px;
+      background: var(--red-soft);
+      color: var(--red);
+      font-size: 27px;
+      font-weight: 700;
+      padding: 12px 42px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .grid {
+      position: absolute;
+      top: 190px;
+      left: 79px;
+      right: 79px;
+      bottom: 54px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 48px;
+    }
+
+    .card {
+      background: var(--card);
+      border-radius: 22px;
+      padding: 36px 46px 40px;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .card::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 48px;
+      width: 104px;
+      height: 8px;
+      background: var(--red);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 34px;
+    }
+
+    .card-title {
+      font-size: 42px;
+      font-weight: 700;
+      color: var(--ink);
+      display: flex;
+      align-items: baseline;
+      gap: 18px;
+    }
+
+    .card-num {
+      color: var(--red);
+      font-weight: 700;
+    }
+
+    .card-pill {
+      background: var(--pill-bg);
+      color: var(--muted);
+      font-size: 24px;
+      font-weight: 500;
+      padding: 10px 26px;
+      border-radius: 999px;
+    }
+
+    .sec-label {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 29px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 22px;
+    }
+
+    .sec-label::before {
+      content: "";
+      width: 8px;
+      height: 28px;
+      background: var(--red);
+      border-radius: 2px;
+      display: inline-block;
+    }
+
+    .item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .item {
+      display: flex;
+      align-items: flex-start;
+      gap: 20px;
+    }
+
+    .badge {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: var(--red-badge);
+      color: var(--red);
+      font-size: 25px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    .item-title {
+      font-size: 29px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.35;
+      margin-bottom: 6px;
+    }
+
+    .item-desc {
+      font-size: 26px;
+      font-weight: 400;
+      color: var(--body);
+      line-height: 1.48;
+    }
+
+    .inline-item {
+      font-size: 26px;
+      color: var(--body);
+      line-height: 1.5;
+    }
+
+    .inline-item strong {
+      font-size: 28px;
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .hl-red {
+      color: var(--red);
+      font-weight: 700;
+    }
+
+    .hl-ink {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .pain-box {
+      background: var(--neutral-box);
+      border-radius: 14px;
+      padding: 22px 28px;
+      font-size: 26px;
+      color: var(--body);
+      line-height: 1.52;
+      margin-bottom: 30px;
+    }
+
+    .pain-box strong {
+      color: var(--ink);
+      font-size: 27px;
+      font-weight: 700;
+    }
+
+    .bottom-panel {
+      margin-top: auto;
+      background: var(--red-soft);
+      border-radius: 14px;
+      padding: 24px 32px 26px 38px;
+      position: relative;
+      height: 214px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    .bottom-panel::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 24px;
+      bottom: 24px;
+      width: 8px;
+      background: var(--red);
+      border-radius: 0 4px 4px 0;
+    }
+
+    .bottom-label {
+      font-size: 29px;
+      font-weight: 700;
+      color: var(--red);
+      margin-bottom: 14px;
+    }
+
+    .next-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .next-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 16px;
+      font-size: 26px;
+      color: var(--body);
+      line-height: 1.44;
+    }
+
+    .sq-dot {
+      width: 11px;
+      height: 11px;
+      background: var(--red);
+      border-radius: 2px;
+      margin-top: 13px;
+      flex-shrink: 0;
+    }
+
+    .goal-headline {
+      font-size: 33px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 10px;
+      line-height: 1.3;
+    }
+
+    .goal-desc {
+      font-size: 26px;
+      color: var(--body);
+      line-height: 1.48;
+    }
+
+    .kpi {
+      color: var(--red);
+      font-weight: 700;
+      font-size: 29px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage-wrapper">
+    <section class="slide" id="slide">
+      <div class="top-bar"></div>
+
+      <header class="header">
+        <div>
+          <h1 class="title">Humming 仓适配与 Mamba 生态适配进展</h1>
+          <p class="subtitle">面向 Ascend 950 双线推进：Humming 完成硬件抽象与 DSL 路线落地，Mamba 独立建仓收口昇腾最优实现</p>
+        </div>
+        <div class="hw-badge">Ascend 950</div>
+      </header>
+
+      <main class="grid">
+        <!-- Left: Humming -->
+        <article class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="card-num">01</span>Humming 仓适配</h2>
+            <span class="card-pill">JIT 量化融合算子</span>
+          </div>
+
+          <div class="sec-label">当前进展</div>
+
+          <div class="item-list">
+            <div class="item">
+              <div class="badge">1</div>
+              <div>
+                <div class="item-title">硬件抽象方案与社区 RFC</div>
+                <div class="item-desc">基于 Humming 现有架构实现 Device 硬件抽象方案，<br />已完成社区 <span class="hl-ink">RFC 提交</span>。</div>
+              </div>
+            </div>
+
+            <div class="item">
+              <div class="badge">2</div>
+              <div>
+                <div class="item-title">CATLASS Python DSL 路线与初版实现</div>
+                <div class="item-desc">围绕 SwiGLU+INT8、GEMM MXFP4×FP8 量化算子，<br />明确 <span class="hl-red">CATLASS Python DSL</span> 路线并完成初版实现。</div>
+              </div>
+            </div>
+
+            <div class="item">
+              <div class="badge">3</div>
+              <div>
+                <div class="item-title">TLA 多线程缺口识别与安全兜底</div>
+                <div class="item-desc">识别 CATLASS TLA 多线程能力缺失并提社区 <span class="hl-ink">Issue</span>，<br />同步实现多线程安全临时方案。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bottom-panel">
+            <div class="bottom-label">下一步计划</div>
+            <div class="next-list">
+              <div class="next-item">
+                <span class="sq-dot"></span>
+                <div><span class="hl-ink">推进主干合入：</span>持续社区沟通，推动昇腾后端合入主干。</div>
+              </div>
+              <div class="next-item">
+                <span class="sq-dot"></span>
+                <div><span class="hl-ink">950 性能突破：</span>交付正式版高性能 JIT 量化融合算子，<br />对标官方算子实现 <span class="kpi">1.1×</span> 性能加速比。</div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Right: Mamba -->
+        <article class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="card-num">02</span>Mamba 生态适配</h2>
+            <span class="card-pill">统一昇腾生态仓</span>
+          </div>
+
+          <div class="pain-box">
+            <strong>当前痛点：</strong>昇腾 Mamba 算子散落各处、缺乏统一生态仓，<br />用户难以识别并选用性能最优版本。
+          </div>
+
+          <div class="sec-label">推进策略</div>
+
+          <div class="item-list" style="gap: 22px;">
+            <div class="item">
+              <div class="badge">1</div>
+              <div class="inline-item">
+                <strong>独立建仓收口：</strong>明确 Mamba 单独建仓，<br />将现有已实现的昇腾 Mamba 算子统一合入。
+              </div>
+            </div>
+
+            <div class="item">
+              <div class="badge">2</div>
+              <div class="inline-item">
+                <strong>横向性能摸底：</strong>测试 FLA 等仓及 causal-conv1d 等算子，<br />对比评估并明确昇腾最优性能版本。
+              </div>
+            </div>
+
+            <div class="item">
+              <div class="badge">3</div>
+              <div class="inline-item">
+                <strong>最优版本集成：</strong>通过源码 Fork 或静态路由方式，<br />统一承接并集成各算子最优实现。
+              </div>
+            </div>
+          </div>
+
+          <div class="bottom-panel">
+            <div class="bottom-label">最终目标</div>
+            <div class="goal-headline">打造 <span class="hl-red">统一的昇腾最优 Mamba 生态仓</span></div>
+            <div class="goal-desc">聚合全栈最优算子实现，彻底消除版本碎片化，<br />为用户提供开箱即用的昇腾最佳性能体验。</div>
+          </div>
+        </article>
+      </main>
+    </section>
+  </div>
+
+  <script>
+    function fitSlide() {
+      const slide = document.getElementById("slide");
+      const scale = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
+      slide.style.transform = `scale(${scale})`;
+    }
+    window.addEventListener("resize", fitSlide);
+    fitSlide();
+  </script>
+</body>
+</html>

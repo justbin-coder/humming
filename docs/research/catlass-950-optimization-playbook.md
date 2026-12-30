@@ -115,3 +115,35 @@ with tla.vec.func(mode="simd"):
 1. **Constexpr 分支与变量预初始化**：条件须直接写 `if _tiling.flag:`（避免先赋局部变量），且凡在 `if` 内赋值并在 `if` 后使用的标量（如 `block_col`）**必须在 `if` 之前预初始化**（如 `block_col = c0`）；
 2. **`origin_shape` 参数类型**：`tla.make_layout(..., origin_shape=...)` 不接受原始 Python tuple，必须包装为 `tla.make_shape(t.origin_shape[0], t.origin_shape[1])`；
 3. **NPUGraph 流捕获**：绝不能在 `with torch.npu.graph(g):` 外部提前缓存 `stream`，必须在捕获闭包内部实时获取 `current_stream` / `_npu_getCurrentRawStream`，否则算子落到默认流而 Graph 捕获为空图！
+
+
+---
+
+## Trick 10：纯 Cube 离线 `nZ` FP4 权重预排（绕开 CANN 9.2.1 `npu_format_cast` FP4 缺失）
+
+- **发现**：实测 CANN 9.2.1 `npu_format_cast(..., 29, customize_dtype=float4_e2m1fn_x2)` 报错（`errno 561103` / `not support recovery format`），迫使 CANN AOT W4A4 只能走 ND 权重读取；而 CATLASS 2.3.0 原生注册了 `REGISTER_GM_TO_L1(nZ, nZ, float4_e2m1x2_t)`！
+- **NPU 1 行离线预排**（与 `host_nd2nz(w_nk2, "zN")` 逐字节一致）：
+  - `(N, K//2)` 按 `(16, 32)` 对齐后 `.reshape(n1, 16, k1, 32).permute(2, 0, 1, 3).contiguous()`，调用 `from_dlpack(..., layout_tag=tla.arch.nZ)` 时务必传入 **1-D 平坦视图 `.reshape(-1)`**（或 4D 视图，禁止 2D！）。
+- **收益**：Decode 单波 `tn=160`（N=4096）零 Pad/零 Crop 原生生效，`16×4096²` 直降 `13%` 至 `5.04 µs`（**`2.29×` 反超 AOT**），`4×7168×4096` 达 **`3.47×` 反超 AOT**！
+
+---
+
+## Trick 11：`Int8` 字节步长缓冲区 + `tla.recast_ptr(..., tla.Float4E2M1)` 规避半字节寻址陷阱
+
+纯 Cube W4A4 中将 `L1A/L1B/L0A/L0B` 统一按 `tla.Int8` 分配精确半字节数（`tm * tk // 2` 等），每个双缓冲槽位通过 `tla.recast_ptr(ptr + slot * bytes, dtype=tla.Float4E2M1)` 重解释为 FP4，避免亚字节偏移歧义，并实现 `256×256` 下 `l0_tk = 256` 恰好满载 `64 KB` L0A/L0B（`mte1` 从 `72%` 降至 `45%`）。
+
+---
+
+## Trick 12：单 L0C `256×256` 启用纯硬件双向 `unit_flag=3`（`use_fix_flag=0`）
+
+- **痛点**：`256×256` 占满 256 KB L0C（无法开 2 级 L0C Ping-Pong），哪怕只留单向 `tla.flag(FIX, CUBE)` 也会阻塞下一块直到上一整块 Fixpipe 写完（损失 `5–10 µs`）。
+- **解法**：完全移除 `f_l0c_free`，仅依靠硬件双向 `unit_flag`（`mmad_mx` 首步 `unit_flag=2`、中间 `0`、末步 `3`，配 `CopyL0C2DstParams(unit_flag=3)`）在分形级自动重叠下一块计算与上一块写回；经 50 次连续随机数据压力测试 `max_rel = 0.000000` 零竞态，`4096×1536×7168` 达 **`67.48 µs`（`0.985×` 追平 AOT）**！
+
+---
+
+## Trick 13：均衡 On-The-Fly `AL1-Full-Load`（`128×256` + L0C Ping-Pong，`K ≤ 4096` 大 M Prefill）
+
+将整行 `128×4096` FP4 `A`（256 KB）+ `SA`（16 KB）常驻 L1 并跨 N 列复用（`464 KB ≤ 512 KB`）：
+1. **均衡连续分片**（每核领取 `[start_t, end_t)` 蛇形连续块）：消除 `grid_m=32` 按行轮询 28 核导致的 `2×` 负载不均（从 `292 µs → 168 µs`）；
+2. **首列边算边载（On-The-Fly `A` Load）**：仅在切行首块（`is_new_row`）的 `kk` 循环内同步搬入 `A[row, kk+1]`，彻底消除 `~6–8 µs` 的 256 KB 同步冷启动停顿；
+3. 叠加 2 级 L0C Ping-Pong，`4096×7168×4096` 跃升至 **`168.5 µs`（`0.970×` vs AOT）**，`4096³` 跃升至 **`102.0 µs`（`0.950×` vs AOT）**。

@@ -58,7 +58,7 @@
 │   ├── rules/
 │   │   └── catlass-950-engineering-rules.md       # 【强制】5 条 950 CATLASS 工程铁律（Demo 降级 / Bitcode 核查 / 离线 zN 预排）
 │   └── skills/                                    # 项目级精选昇腾/CANNBot Skills（16 个，按需加载）
-│       ├── catlass-ascend950-advanced-tricks/     # 【自研沉淀】官方未覆盖的 9 项 950 实机优化 Trick（ShiftW4ToW8 / 128x256 PP / Fast-ACL）
+│       ├── catlass-ascend950-advanced-tricks/     # 【自研沉淀】官方未覆盖的 13 项 950 实机优化 Trick（W4A8 ShiftW4ToW8 + W4A4 纯 Cube 离线 nZ / 双向 unit_flag=3 / AL1-OTF）
 │       ├── catlass-python-workflow/               # 【官方主力】CATLASS Python TLA 算子开发总控工作流
 │       ├── catlass-python-design/                 # 【官方主力】CATLASS Python 算子设计规范
 │       ├── catlass-python-develop/                # 【官方主力】CATLASS Python 流水线骨架（gemm_pipelined）与开发门禁
@@ -100,10 +100,13 @@
     └── research/
         ├── reference-benchmarks.md                # 业界范本参考（vLLM / Triton / PyTorch / DeepJIT / CATLASS）
         ├── stage1-179-950-audit.md                # Stage 1：179 实机环境、CATLASS 2.3.0 并发审计与 CANN AOT 基线
-        ├── stage2-3-jit-vs-aot-950-report.md      # Stage 2/3：最新 W4A8 MXFP CATLASS TLA JIT vs CANN 9.2.1 AOT 实测报告
-        ├── ascend950-jit-vs-aot-benchmark.html    # 27-Shape 交互式性能评测看板（Speedup = AOT / JIT）
-        ├── catlass-950-optimization-playbook.md   # 官方 Skill/知识库未覆盖的 9 项 950 实机优化实战手册
-        └── jit_vs_aot_950.json                    # 27 个 Shape 的原始 JIT vs AOT 基准数据（Eager + NPUGraph + Profiler）
+        ├── stage2-3-jit-vs-aot-950-report.md      # Stage 2/3：W4A8 MXFP CATLASS TLA JIT vs CANN 9.2.1 AOT 实测报告
+        ├── ascend950-jit-vs-aot-benchmark.html    # W4A8 27-Shape 交互式性能评测看板（Speedup = AOT / JIT）
+        ├── w4a4-jit-vs-aot-950-report.md          # 【新基线】W4A4 MXFP4 纯 Cube CATLASS TLA JIT vs CANN 9.2.1 AOT 实测报告（Decode 1.56×–3.36× 超越 AOT）
+        ├── ascend950-w4a4-jit-vs-aot-benchmark.html # W4A4 27-Shape 交互式性能评测看板（Speedup = AOT / JIT）
+        ├── catlass-950-optimization-playbook.md   # 官方 Skill/知识库未覆盖的 13 项 950 实机优化实战手册
+        ├── jit_vs_aot_950.json                    # W4A8 27 个 Shape 的原始 JIT vs AOT 基准数据
+        └── w4a4_jit_vs_aot_950.json               # W4A4 27 个 Shape 的原始 JIT vs AOT 基准数据（Eager + NPUGraph + Profiler）
 ```
 
 ---
